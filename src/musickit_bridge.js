@@ -2,12 +2,35 @@
   if (window.__gpuiAmInstalled) return;
   window.__gpuiAmInstalled = true;
 
+  try {
+    if (!document.getElementById('__gpui_no_anim')) {
+      const style = document.createElement('style');
+      style.id = '__gpui_no_anim';
+      style.textContent = '*{animation:none!important;transition:none!important;}';
+      (document.head || document.documentElement)?.appendChild(style);
+    }
+  } catch (_) {}
+
   const emit = (obj) => {
     try {
       if (typeof window.__gpuiBridge === 'function') {
         window.__gpuiBridge(JSON.stringify(obj));
       }
     } catch (_) {}
+  };
+
+  const extractErrorMessage = (err) => {
+    if (!err) return 'Playback error';
+    if (typeof err === 'string') return err;
+    if (err.errorMessage) return String(err.errorMessage);
+    if (err.message) return String(err.message);
+    if (err.description) return String(err.description);
+    if (err.errorCode) return `Playback error (${err.errorCode})`;
+    try {
+      return JSON.stringify(err);
+    } catch (_) {
+      return String(err);
+    }
   };
 
   const getMk = () => {
@@ -44,11 +67,14 @@
     const attrs = item.attributes || {};
     const playParams = attrs.playParams || item.playParams || {};
     const id = String(item.id || playParams.id || '');
+    const catRelId = item.relationships?.catalog?.data?.[0]?.id || null;
     const catalogId = playParams.catalogId
       ? String(playParams.catalogId)
-      : (item.type === 'songs' || playParams.kind === 'song') && !id.startsWith('i.')
-        ? id
-        : null;
+      : catRelId
+        ? String(catRelId)
+        : (item.type === 'songs' || playParams.kind === 'song') && !id.startsWith('i.')
+          ? id
+          : null;
     const playId = String(playParams.id || catalogId || id);
     const isLibrary =
       String(item.type || '').startsWith('library') ||
@@ -65,9 +91,16 @@
           : Math.round(item.playbackDuration * 1000);
     }
 
+    let urlAlbumId = null;
+    if (typeof attrs.url === 'string') {
+      const m = attrs.url.match(/\/album\/[^/]+\/(\d+)/);
+      if (m) urlAlbumId = m[1];
+    }
+
     const albumId =
       item.relationships?.albums?.data?.[0]?.id ||
       attrs.albumId ||
+      urlAlbumId ||
       null;
     const artistId =
       item.relationships?.artists?.data?.[0]?.id ||
@@ -96,10 +129,20 @@
     const attrs = item.attributes || {};
     const id = String(item.id || '');
     const isLibrary = String(item.type || '').startsWith('library') || id.startsWith('l.');
+    const catId =
+      item.relationships?.catalog?.data?.[0]?.id ||
+      attrs.playParams?.catalogId ||
+      (!isLibrary && id ? id : null);
+    const artistId =
+      item.relationships?.artists?.data?.[0]?.id ||
+      attrs.artistId ||
+      null;
     return {
       id,
+      catalog_id: catId ? String(catId) : null,
       name: String(attrs.name || 'Untitled Album'),
       artist: String(attrs.artistName || ''),
+      artist_id: artistId ? String(artistId) : null,
       artwork_url: extractArtworkUrl(attrs.artwork),
       release_year: extractYear(attrs.releaseDate),
       release_date: attrs.releaseDate ? String(attrs.releaseDate) : null,
@@ -116,10 +159,15 @@
     const attrs = item.attributes || {};
     const id = String(item.id || '');
     const isLibrary = String(item.type || '').startsWith('library') || id.startsWith('r.');
+    const catItem = item.relationships?.catalog?.data?.[0] || null;
+    const catId = catItem?.id || (!isLibrary && id ? id : null);
     return {
       id,
+      catalog_id: catId ? String(catId) : null,
       name: String(attrs.name || 'Unknown Artist'),
-      artwork_url: extractArtworkUrl(attrs.artwork),
+      artwork_url:
+        extractArtworkUrl(attrs.artwork) ||
+        extractArtworkUrl(catItem?.attributes?.artwork),
       is_library: isLibrary,
     };
   };
@@ -199,17 +247,23 @@
   };
 
   let lastTimeEmitMs = 0;
+  let snapshotQueued = false;
   const bindEvents = () => {
     const mk = getMk();
     const events = window.MusicKit?.Events;
     if (!mk || !events || mk.__gpuiEventsBound) return;
     mk.__gpuiEventsBound = true;
 
-    const emitSnapshot = () => {
-      const s = getSnapshot();
-      if (s.snapshot) {
-        emit({ type: 'snapshot', snapshot: s.snapshot });
-      }
+    const scheduleEmitSnapshot = () => {
+      if (snapshotQueued) return;
+      snapshotQueued = true;
+      queueMicrotask(() => {
+        snapshotQueued = false;
+        const s = getSnapshot();
+        if (s.snapshot) {
+          emit({ type: 'snapshot', snapshot: s.snapshot });
+        }
+      });
     };
 
     for (const evName of [
@@ -219,9 +273,17 @@
       events.queuePositionDidChange,
       events.shuffleModeDidChange,
       events.repeatModeDidChange,
-      events.playbackVolumeDidChange,
     ]) {
-      if (evName) mk.addEventListener(evName, emitSnapshot);
+      if (evName) mk.addEventListener(evName, scheduleEmitSnapshot);
+    }
+
+    if (events.playbackVolumeDidChange) {
+      mk.addEventListener(events.playbackVolumeDidChange, () => {
+        const v = Number(mk.volume);
+        if (Number.isFinite(v)) {
+          emit({ type: 'volume', volume: Math.max(0, Math.min(1, v)) });
+        }
+      });
     }
 
     if (events.playbackTimeDidChange) {
@@ -235,6 +297,7 @@
           type: 'time',
           current_time_secs: Number.isFinite(cur) ? cur : 0,
           duration_secs: Number.isFinite(dur) ? dur : 0,
+          seeked: false,
         });
       });
     }
@@ -247,6 +310,7 @@
           type: 'time',
           current_time_secs: Number.isFinite(cur) ? cur : 0,
           duration_secs: Number.isFinite(dur) ? dur : 0,
+          seeked: false,
         });
       });
     }
@@ -258,10 +322,13 @@
     ]) {
       if (authEv) {
         mk.addEventListener(authEv, () => {
+          cachedRecsData = null;
+          cachedRecsAt = 0;
           emit({
             type: 'auth',
             is_authorized: Boolean(mk.isAuthorized),
             storefront_id: getStorefront(mk),
+            preview_only: Boolean(mk.previewOnly),
           });
         });
       }
@@ -269,8 +336,7 @@
 
     if (events.mediaPlaybackError) {
       mk.addEventListener(events.mediaPlaybackError, (err) => {
-        const message = err?.message || err?.description || String(err || 'Playback error');
-        emit({ type: 'error', message });
+        emit({ type: 'error', message: extractErrorMessage(err) });
       });
     }
 
@@ -289,14 +355,82 @@
     return await mk.api.music(path, query);
   };
 
-  const paginateLibrary = async (path, mapper, maxItems = 4000) => {
+  let cachedRecsData = null;
+  let cachedRecsAt = 0;
+  let cachedRecsInFlight = null;
+
+  const getRecommendations = async (force = false) => {
+    const now = Date.now();
+    if (!force && cachedRecsData && now - cachedRecsAt < 30000) {
+      return cachedRecsData;
+    }
+    if (!force && cachedRecsInFlight) {
+      return await cachedRecsInFlight;
+    }
+    cachedRecsInFlight = (async () => {
+      try {
+        const res = await apiGet('/v1/me/recommendations', { limit: 30 });
+        const data = res?.data?.data || [];
+        cachedRecsData = data;
+        cachedRecsAt = Date.now();
+        return data;
+      } finally {
+        cachedRecsInFlight = null;
+      }
+    })();
+    return await cachedRecsInFlight;
+  };
+
+  const paginateLibrary = async (path, mapper, maxItems = 5000, extraQuery = {}) => {
     const mk = getMk();
     if (!mk || !mk.isAuthorized) return [];
-    const results = [];
-    let offset = 0;
     const limit = 100;
+
+    let firstRes;
+    try {
+      firstRes = await mk.api.music(path, { ...extraQuery, limit, offset: 0 });
+    } catch (err) {
+      if (Object.keys(extraQuery).length > 0) {
+        firstRes = await mk.api.music(path, { limit, offset: 0 });
+        extraQuery = {};
+      } else {
+        throw err;
+      }
+    }
+
+    const firstItems = firstRes?.data?.data || [];
+    if (!Array.isArray(firstItems) || firstItems.length === 0) return [];
+    const results = firstItems.map(mapper).filter(Boolean);
+    if (!firstRes?.data?.next || firstItems.length < limit || results.length >= maxItems) {
+      return results.slice(0, maxItems);
+    }
+
+    const total = Number(firstRes?.data?.meta?.total || 0);
+    if (total > limit) {
+      const cappedTotal = Math.min(total, maxItems);
+      const offsets = [];
+      for (let off = firstItems.length; off < cappedTotal; off += limit) {
+        offsets.push(off);
+      }
+      const CONCURRENCY = 3;
+      for (let i = 0; i < offsets.length && results.length < maxItems; i += CONCURRENCY) {
+        const batch = offsets.slice(i, i + CONCURRENCY);
+        const pages = await Promise.all(
+          batch.map((offset) => mk.api.music(path, { ...extraQuery, limit, offset }))
+        );
+        for (const page of pages) {
+          for (const item of page?.data?.data || []) {
+            const mapped = mapper(item);
+            if (mapped) results.push(mapped);
+          }
+        }
+      }
+      return results.slice(0, maxItems);
+    }
+
+    let offset = firstItems.length;
     while (results.length < maxItems) {
-      const res = await mk.api.music(path, { limit, offset });
+      const res = await mk.api.music(path, { ...extraQuery, limit, offset });
       const items = res?.data?.data;
       if (!Array.isArray(items) || items.length === 0) break;
       for (const item of items) {
@@ -306,7 +440,27 @@
       if (!res?.data?.next || items.length < limit) break;
       offset += items.length;
     }
-    return results;
+    return results.slice(0, maxItems);
+  };
+
+  const paginateRelNext = async (initialItems, initialNext, mapper, maxItems = 1000) => {
+    const out = initialItems.map(mapper).filter(Boolean);
+    let nextUrl = initialNext || null;
+    while (nextUrl && out.length < maxItems) {
+      try {
+        const res = await apiGet(nextUrl);
+        const items = res?.data?.data || [];
+        if (!Array.isArray(items) || items.length === 0) break;
+        for (const item of items) {
+          const mapped = mapper(item);
+          if (mapped) out.push(mapped);
+        }
+        nextUrl = res?.data?.next || null;
+      } catch (_) {
+        break;
+      }
+    }
+    return out.slice(0, maxItems);
   };
 
   const checkWidevine = async () => {
@@ -335,9 +489,9 @@
       const mk = getMk();
       if (token) {
         const exp = '; path=/; domain=.music.apple.com; max-age=15552000; secure';
-        document.cookie = `media-user-token=${token}${exp}`;
+        document.cookie = `media-user-token=${encodeURIComponent(token)}${exp}`;
         if (storefrontId) {
-          document.cookie = `itua=${storefrontId}${exp}`;
+          document.cookie = `itua=${encodeURIComponent(storefrontId)}${exp}`;
         }
         if (mk) {
           try { mk.updateUserTokenFromStorage?.(); } catch (_) {}
@@ -350,31 +504,49 @@
       return getSnapshot();
     },
 
-    async playTracks(playIds, startIndex = 0, shuffle = false) {
+    async playTracks(playIds, startIndex = 0, shuffle = null) {
       const mk = getMk();
       if (!mk) throw new Error('MusicKit not ready');
-      mk.shuffleMode = shuffle ? 1 : 0;
+      if (!Array.isArray(playIds) || playIds.length === 0) {
+        return getSnapshot().snapshot;
+      }
+      if (shuffle !== null && shuffle !== undefined) {
+        mk.shuffleMode = shuffle ? 1 : 0;
+      }
+      const clampedStart = Math.max(0, Math.min(Number(startIndex) || 0, playIds.length - 1));
       await mk.setQueue({
         songs: playIds,
-        startWith: Math.max(0, startIndex),
+        startWith: clampedStart,
         startPlaying: true,
       });
-      if (Number(mk.playbackState) !== 2 && Number(mk.playbackState) !== 1) {
-        try { await mk.play(); } catch (_) {}
+      if (![1, 2, 6, 8].includes(Number(mk.playbackState))) {
+        try {
+          await mk.play();
+        } catch (err) {
+          emit({ type: 'error', message: extractErrorMessage(err) });
+          throw err;
+        }
       }
       return getSnapshot().snapshot;
     },
 
-    async playContainer(kind, id, shuffle = false) {
+    async playContainer(kind, id, shuffle = null) {
       const mk = getMk();
       if (!mk) throw new Error('MusicKit not ready');
-      mk.shuffleMode = shuffle ? 1 : 0;
+      if (shuffle !== null && shuffle !== undefined) {
+        mk.shuffleMode = shuffle ? 1 : 0;
+      }
       await mk.setQueue({
         [kind]: id,
         startPlaying: true,
       });
-      if (Number(mk.playbackState) !== 2 && Number(mk.playbackState) !== 1) {
-        try { await mk.play(); } catch (_) {}
+      if (![1, 2, 6, 8].includes(Number(mk.playbackState))) {
+        try {
+          await mk.play();
+        } catch (err) {
+          emit({ type: 'error', message: extractErrorMessage(err) });
+          throw err;
+        }
       }
       return getSnapshot().snapshot;
     },
@@ -423,8 +595,12 @@
     async previous() {
       const mk = getMk();
       if (!mk) return null;
-      if (Number(mk.currentPlaybackTime || 0) > 3.0) {
+      const pos = Number(mk.queue?.position ?? mk._queue?.position ?? 0);
+      if (Number(mk.currentPlaybackTime || 0) > 3.0 || (pos <= 0 && Number(mk.repeatMode) !== 2)) {
         await mk.seekToTime(0);
+        lastTimeEmitMs = 0;
+        const dur = Number(mk.currentPlaybackDuration || 0);
+        emit({ type: 'time', current_time_secs: 0, duration_secs: Number.isFinite(dur) ? dur : 0, seeked: true });
       } else {
         await mk.skipToPreviousItem();
       }
@@ -434,15 +610,28 @@
     async seek(secs) {
       const mk = getMk();
       if (!mk) return null;
-      await mk.seekToTime(Math.max(0, Number(secs) || 0));
+      const dur = Number(mk.currentPlaybackDuration || 0);
+      let target = Math.max(0, Number(secs) || 0);
+      if (Number.isFinite(dur) && dur > 0) {
+        target = Math.min(target, Math.max(0, dur - 0.1));
+      }
+      lastTimeEmitMs = 0;
+      await mk.seekToTime(target);
+      emit({
+        type: 'time',
+        current_time_secs: target,
+        duration_secs: Number.isFinite(dur) ? dur : 0,
+        seeked: true,
+      });
       return getSnapshot().snapshot;
     },
 
     async setVolume(vol) {
       const mk = getMk();
       if (!mk) return null;
-      mk.volume = Math.max(0, Math.min(1, Number(vol) || 0));
-      return getSnapshot().snapshot;
+      const clamped = Math.max(0, Math.min(1, Number(vol) || 0));
+      mk.volume = clamped;
+      return { volume: Number.isFinite(Number(mk.volume)) ? Number(mk.volume) : clamped };
     },
 
     async toggleShuffle() {
@@ -488,14 +677,71 @@
     async playNext(playId) {
       const mk = getMk();
       if (!mk) return null;
-      await mk.playNext({ song: playId });
+      const items = mk?.queue?.items || mk?._queue?.items || [];
+      if (!Array.isArray(items) || items.length === 0) {
+        await mk.setQueue({ songs: [playId], startPlaying: true });
+      } else {
+        await mk.playNext({ song: playId });
+      }
       return getSnapshot().snapshot;
     },
 
     async playLater(playId) {
       const mk = getMk();
       if (!mk) return null;
-      await mk.playLater({ song: playId });
+      const items = mk?.queue?.items || mk?._queue?.items || [];
+      if (!Array.isArray(items) || items.length === 0) {
+        await mk.setQueue({ songs: [playId], startPlaying: true });
+      } else {
+        await mk.playLater({ song: playId });
+      }
+      return getSnapshot().snapshot;
+    },
+
+    async removeFromQueue(index) {
+      const mk = getMk();
+      if (!mk) return null;
+      const idx = Number(index);
+      if (Number.isInteger(idx) && idx >= 0) {
+        if (typeof mk.queue?.remove === 'function') {
+          await mk.queue.remove(idx);
+        } else {
+          const items = getQueueItems(mk);
+          if (idx < items.length) {
+            const remaining = items.filter((_, i) => i !== idx).map((t) => t.play_id).filter(Boolean);
+            const curPos = Number(mk.queue?.position ?? mk._queue?.position ?? 0);
+            const nextPos = idx < curPos
+              ? Math.max(0, curPos - 1)
+              : Math.min(curPos, Math.max(0, remaining.length - 1));
+            if (remaining.length === 0) {
+              if (typeof mk.clearQueue === 'function') await mk.clearQueue();
+              else if (typeof mk.stop === 'function') await mk.stop();
+            } else {
+              await mk.setQueue({
+                songs: remaining,
+                startWith: nextPos,
+                startPlaying: Number(mk.playbackState) === 2,
+              });
+            }
+          }
+        }
+      }
+      return getSnapshot().snapshot;
+    },
+
+    async clearQueue() {
+      const mk = getMk();
+      if (!mk) return null;
+      if (typeof mk.stop === 'function') {
+        try { await mk.stop(); } catch (_) {}
+      } else {
+        try { await mk.pause(); } catch (_) {}
+      }
+      if (typeof mk.clearQueue === 'function') {
+        await mk.clearQueue();
+      } else {
+        await mk.setQueue({ songs: [], startPlaying: false }).catch(() => {});
+      }
       return getSnapshot().snapshot;
     },
 
@@ -551,25 +797,36 @@
         recommendations: [],
       };
 
-      try {
-        const res = await apiGet('/v1/me/recent/played', { limit: 20 });
-        for (const item of res?.data?.data || []) {
-          if (item.type === 'albums' || item.type === 'library-albums') {
-            feed.recently_played_albums.push(serializeAlbum(item));
-          } else if (item.type === 'playlists' || item.type === 'library-playlists') {
-            feed.recently_played_playlists.push(serializePlaylist(item));
+      const fetchRecentContainers = async () => {
+        const res1 = await apiGet('/v1/me/recent/played', { limit: 10 });
+        const pushItems = (items) => {
+          for (const item of items || []) {
+            if (item.type === 'albums' || item.type === 'library-albums') {
+              const a = serializeAlbum(item);
+              if (a) feed.recently_played_albums.push(a);
+            } else if (item.type === 'playlists' || item.type === 'library-playlists') {
+              const p = serializePlaylist(item);
+              if (p) feed.recently_played_playlists.push(p);
+            }
           }
+        };
+        pushItems(res1?.data?.data);
+        if (res1?.data?.next) {
+          try {
+            const res2 = await apiGet(res1.data.next);
+            pushItems(res2?.data?.data);
+          } catch (_) {}
         }
-      } catch (_) {}
+      };
 
-      try {
+      const fetchRecentTracks = async () => {
         const res = await apiGet('/v1/me/recent/played/tracks', { limit: 20 });
         feed.recently_played_tracks = (res?.data?.data || []).map(serializeTrack).filter(Boolean);
-      } catch (_) {}
+      };
 
-      try {
-        const res = await apiGet('/v1/me/recommendations', { limit: 30 });
-        for (const rec of res?.data?.data || []) {
+      const fetchRecs = async () => {
+        const recs = await getRecommendations(false);
+        for (const rec of recs) {
           const title = rec?.attributes?.title?.stringForDisplay || rec?.attributes?.reason?.stringForDisplay || 'Recommended';
           const group = {
             id: String(rec.id || title),
@@ -580,23 +837,37 @@
           };
           for (const child of rec?.relationships?.contents?.data || []) {
             if (child.type === 'albums' || child.type === 'library-albums') {
-              group.albums.push(serializeAlbum(child));
+              const mapped = serializeAlbum(child);
+              if (mapped) group.albums.push(mapped);
             } else if (child.type === 'playlists' || child.type === 'library-playlists') {
-              group.playlists.push(serializePlaylist(child));
+              const mapped = serializePlaylist(child);
+              if (mapped) group.playlists.push(mapped);
             } else if (child.type === 'songs' || child.type === 'library-songs') {
-              group.tracks.push(serializeTrack(child));
+              const mapped = serializeTrack(child);
+              if (mapped) group.tracks.push(mapped);
             }
           }
           if (group.albums.length || group.playlists.length || group.tracks.length) {
             feed.recommendations.push(group);
           }
         }
-      } catch (_) {}
+      };
+
+      const settled = await Promise.allSettled([
+        fetchRecentContainers(),
+        fetchRecentTracks(),
+        fetchRecs(),
+      ]);
+      for (const s of settled) {
+        if (s.status === 'rejected') {
+          try { console.warn('[gpuiAm] fetchHome partial failure:', s.reason); } catch (_) {}
+        }
+      }
 
       return feed;
     },
 
-    async fetchNewReleases() {
+    async fetchNewReleases(force = false) {
       const mk = getMk();
       if (!mk || !mk.isAuthorized) {
         return {
@@ -611,7 +882,7 @@
           String(a.release_date || a.release_year || '')
         );
 
-      const res = await apiGet('/v1/me/recommendations', { limit: 30 });
+      const recs = await getRecommendations(Boolean(force));
       const forYou = [];
       const seenForYouIds = new Set();
       let newMusicMix = null;
@@ -626,7 +897,7 @@
         }
       };
 
-      for (const rec of res?.data?.data || []) {
+      for (const rec of recs) {
         const id = String(rec.id || '');
         const title = String(
           rec?.attributes?.title?.stringForDisplay ||
@@ -706,7 +977,9 @@
     },
 
     async fetchLibrarySongs() {
-      return await paginateLibrary('/v1/me/library/songs', serializeTrack, 5000);
+      return await paginateLibrary('/v1/me/library/songs', serializeTrack, 5000, {
+        include: 'albums,artists',
+      });
     },
 
     async fetchLibraryAlbums() {
@@ -714,7 +987,9 @@
     },
 
     async fetchLibraryArtists() {
-      return await paginateLibrary('/v1/me/library/artists', serializeArtist, 2500);
+      return await paginateLibrary('/v1/me/library/artists', serializeArtist, 2500, {
+        include: 'catalog',
+      });
     },
 
     async fetchLibraryPlaylists() {
@@ -728,16 +1003,36 @@
       const path = isLibrary
         ? `/v1/me/library/albums/${encodeURIComponent(id)}`
         : `/v1/catalog/${sf}/albums/${encodeURIComponent(id)}`;
-      const res = await apiGet(path, { include: 'tracks' });
+      let res;
+      try {
+        res = await apiGet(path, { include: isLibrary ? 'tracks' : 'tracks,artists' });
+      } catch (err) {
+        if (!isLibrary) res = await apiGet(path, { include: 'tracks' });
+        else throw err;
+      }
       const item = res?.data?.data?.[0];
       if (!item) throw new Error('Album not found');
       const album = serializeAlbum(item);
-      let tracks = (item.relationships?.tracks?.data || []).map(serializeTrack).filter(Boolean);
+      let tracks = await paginateRelNext(
+        item.relationships?.tracks?.data || [],
+        item.relationships?.tracks?.next,
+        serializeTrack,
+        1000
+      );
       if (tracks.length === 0) {
         try {
           const trRes = await apiGet(`${path}/tracks`, { limit: 100 });
-          tracks = (trRes?.data?.data || []).map(serializeTrack).filter(Boolean);
+          tracks = await paginateRelNext(
+            trRes?.data?.data || [],
+            trRes?.data?.next,
+            serializeTrack,
+            1000
+          );
         } catch (_) {}
+      }
+      for (const tr of tracks) {
+        if (!tr.album_id) tr.album_id = album.id;
+        if (!tr.artist_id && album.artist_id) tr.artist_id = album.artist_id;
       }
       return { kind: 'album', album, tracks };
     },
@@ -753,11 +1048,21 @@
       const item = res?.data?.data?.[0];
       if (!item) throw new Error('Playlist not found');
       const playlist = serializePlaylist(item);
-      let tracks = (item.relationships?.tracks?.data || []).map(serializeTrack).filter(Boolean);
+      let tracks = await paginateRelNext(
+        item.relationships?.tracks?.data || [],
+        item.relationships?.tracks?.next,
+        serializeTrack,
+        1000
+      );
       if (tracks.length === 0) {
         try {
           const trRes = await apiGet(`${path}/tracks`, { limit: 100 });
-          tracks = (trRes?.data?.data || []).map(serializeTrack).filter(Boolean);
+          tracks = await paginateRelNext(
+            trRes?.data?.data || [],
+            trRes?.data?.next,
+            serializeTrack,
+            1000
+          );
         } catch (_) {}
       }
       return { kind: 'playlist', playlist, tracks };
@@ -768,18 +1073,86 @@
       if (!mk) throw new Error('MusicKit not ready');
       const sf = getStorefront(mk);
       if (isLibrary) {
-        const res = await apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}`, { include: 'albums' });
+        let res;
+        try {
+          res = await apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}`, {
+            include: 'albums,catalog',
+          });
+        } catch (_) {
+          res = await apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}`, {
+            include: 'albums',
+          });
+        }
         const item = res?.data?.data?.[0];
         if (!item) throw new Error('Artist not found');
         const artist = serializeArtist(item);
-        let albums = (item.relationships?.albums?.data || []).map(serializeAlbum).filter(Boolean);
+        let albums = await paginateRelNext(
+          item.relationships?.albums?.data || [],
+          item.relationships?.albums?.next,
+          serializeAlbum,
+          200
+        );
         if (albums.length === 0) {
           try {
             const alRes = await apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}/albums`, { limit: 100 });
-            albums = (alRes?.data?.data || []).map(serializeAlbum).filter(Boolean);
+            albums = await paginateRelNext(
+              alRes?.data?.data || [],
+              alRes?.data?.next,
+              serializeAlbum,
+              200
+            );
           } catch (_) {}
         }
-        return { kind: 'artist', artist, top_songs: [], albums };
+
+        let catalogId = artist.catalog_id;
+        if (!catalogId) {
+          try {
+            const catRes = await apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}/catalog`);
+            const catItem = catRes?.data?.data?.[0];
+            if (catItem?.id) {
+              catalogId = String(catItem.id);
+              artist.catalog_id = catalogId;
+              if (!artist.artwork_url) {
+                artist.artwork_url = extractArtworkUrl(catItem?.attributes?.artwork);
+              }
+            }
+          } catch (_) {}
+        }
+
+        let top_songs = [];
+        if (catalogId) {
+          try {
+            const catRes = await apiGet(`/v1/catalog/${sf}/artists/${encodeURIComponent(catalogId)}`, {
+              include: 'albums',
+              views: 'top-songs',
+            });
+            const catItem = catRes?.data?.data?.[0];
+            if (catItem) {
+              if (!artist.artwork_url) {
+                artist.artwork_url = extractArtworkUrl(catItem?.attributes?.artwork);
+              }
+              top_songs = (catItem.views?.['top-songs']?.data || []).map(serializeTrack).filter(Boolean);
+              const catAlbums = await paginateRelNext(
+                catItem.relationships?.albums?.data || [],
+                catItem.relationships?.albums?.next,
+                serializeAlbum,
+                150
+              );
+              const seenKeys = new Set(
+                albums.map((a) => `${a.catalog_id || a.id}:${a.name.toLowerCase()}`)
+              );
+              for (const ca of catAlbums) {
+                const key = `${ca.catalog_id || ca.id}:${ca.name.toLowerCase()}`;
+                if (!seenKeys.has(key)) {
+                  seenKeys.add(key);
+                  albums.push(ca);
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
+        return { kind: 'artist', artist, top_songs, albums };
       } else {
         const res = await apiGet(`/v1/catalog/${sf}/artists/${encodeURIComponent(id)}`, {
           include: 'albums',
@@ -789,22 +1162,39 @@
         if (!item) throw new Error('Artist not found');
         const artist = serializeArtist(item);
         const top_songs = (item.views?.['top-songs']?.data || []).map(serializeTrack).filter(Boolean);
-        const albums = (item.relationships?.albums?.data || []).map(serializeAlbum).filter(Boolean);
+        const albums = await paginateRelNext(
+          item.relationships?.albums?.data || [],
+          item.relationships?.albums?.next,
+          serializeAlbum,
+          150
+        );
         return { kind: 'artist', artist, top_songs, albums };
       }
     },
 
-    async fetchLyrics(catalogId) {
+    async fetchLyrics(catalogId, libraryId = null) {
       const mk = getMk();
-      if (!mk || !mk.isAuthorized || !catalogId) return null;
-      const sf = getStorefront(mk);
-      try {
-        const res = await apiGet(`/v1/catalog/${sf}/songs/${encodeURIComponent(catalogId)}/lyrics`);
-        const ttml = res?.data?.data?.[0]?.attributes?.ttml;
-        return typeof ttml === 'string' ? ttml : null;
-      } catch (_) {
-        return null;
+      if (!mk || !mk.isAuthorized) return null;
+      let catId = catalogId ? String(catalogId) : '';
+      if (!catId && libraryId) {
+        try {
+          const catRes = await apiGet(`/v1/me/library/songs/${encodeURIComponent(libraryId)}/catalog`);
+          const found = catRes?.data?.data?.[0]?.id;
+          if (found) catId = String(found);
+        } catch (_) {}
       }
+      if (!catId) return null;
+      const sf = getStorefront(mk);
+      for (const endpoint of ['lyrics', 'syllable-lyrics']) {
+        try {
+          const res = await apiGet(`/v1/catalog/${sf}/songs/${encodeURIComponent(catId)}/${endpoint}`);
+          const ttml = res?.data?.data?.[0]?.attributes?.ttml;
+          if (typeof ttml === 'string' && ttml.trim().length > 0) {
+            return ttml;
+          }
+        } catch (_) {}
+      }
+      return null;
     },
 
     async addToLibrary(kind, id) {

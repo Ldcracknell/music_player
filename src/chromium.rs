@@ -9,6 +9,8 @@ use anyhow::{Context, Result, anyhow};
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
+use crate::cache::ensure_private_dir;
+
 pub const CHROMIUM_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
 
 pub fn pick_free_port() -> Result<u16> {
@@ -49,7 +51,7 @@ pub fn find_chromium_binary() -> Result<PathBuf> {
 
 /// Ensures the isolated Chromium profile can locate Widevine CDM (`com.widevine.alpha`).
 pub fn ensure_widevine_in_profile(profile_dir: &Path) -> Result<()> {
-    fs::create_dir_all(profile_dir)
+    ensure_private_dir(profile_dir)
         .with_context(|| format!("create profile dir {}", profile_dir.display()))?;
 
     let profile_wv = profile_dir.join("WidevineCdm");
@@ -66,55 +68,127 @@ pub fn ensure_widevine_in_profile(profile_dir: &Path) -> Result<()> {
     }
 
     if let Some(cfg_dir) = dirs::config_dir() {
-        let user_wv = cfg_dir.join("chromium/WidevineCdm");
-        if user_wv.is_dir() {
-            symlink(&user_wv, &profile_wv).with_context(|| {
-                format!(
-                    "symlink WidevineCdm {} -> {}",
-                    profile_wv.display(),
+        for sub in ["chromium/WidevineCdm", "google-chrome/WidevineCdm"] {
+            let user_wv = cfg_dir.join(sub);
+            if user_wv.is_dir() {
+                symlink(&user_wv, &profile_wv).with_context(|| {
+                    format!(
+                        "symlink WidevineCdm {} -> {}",
+                        profile_wv.display(),
+                        user_wv.display()
+                    )
+                })?;
+                info!(
+                    "linked WidevineCdm from {} into profile",
                     user_wv.display()
-                )
-            })?;
-            info!(
-                "linked WidevineCdm from {} into profile",
-                user_wv.display()
-            );
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    for sys in [
+        "/usr/lib/chromium/WidevineCdm",
+        "/opt/google/chrome/WidevineCdm",
+        "/usr/lib/chromium-browser/WidevineCdm",
+        "/usr/lib64/chromium/WidevineCdm",
+    ] {
+        let system_wv = Path::new(sys);
+        if system_wv.is_dir() {
+            fs::create_dir_all(&profile_wv)?;
+            let hint_file = profile_wv.join("latest-component-updated-widevine-cdm");
+            fs::write(
+                &hint_file,
+                format!(r#"{{"Path":"{}"}}"#, system_wv.display()),
+            )?;
+            info!("configured system WidevineCdm hint in {}", hint_file.display());
             return Ok(());
         }
     }
 
-    let system_wv = Path::new("/usr/lib/chromium/WidevineCdm");
-    if system_wv.is_dir() {
-        fs::create_dir_all(&profile_wv)?;
-        let hint_file = profile_wv.join("latest-component-updated-widevine-cdm");
-        fs::write(
-            &hint_file,
-            r#"{"Path":"/usr/lib/chromium/WidevineCdm"}"#,
-        )?;
-        info!("configured system WidevineCdm hint in {}", hint_file.display());
-        return Ok(());
-    }
-
-    warn!("no WidevineCdm found in ~/.config/chromium/WidevineCdm or /usr/lib/chromium/WidevineCdm");
+    warn!("no WidevineCdm found in Chromium/Chrome user or system directories");
     Ok(())
 }
 
-/// Cleans up a stale Chromium `SingletonLock` if the owning PID is no longer alive.
+/// Cleans up a stale Chromium `SingletonLock` if dead, or terminates an orphaned headless worker
+/// pinned to this exact isolated profile directory.
 pub fn cleanup_stale_singleton_lock(profile_dir: &Path) {
     let lock_path = profile_dir.join("SingletonLock");
-    if let Ok(target) = fs::read_link(&lock_path)
-        && let Some(target_str) = target.to_str()
-        && let Some((_, pid_str)) = target_str.rsplit_once('-')
-        && let Ok(pid) = pid_str.parse::<i32>()
-    {
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        if !alive {
-            debug!("removing stale Chromium SingletonLock for dead pid {pid}");
-            for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
-                let _ = fs::remove_file(profile_dir.join(name));
+    let Ok(target) = fs::read_link(&lock_path) else {
+        return;
+    };
+    let Some(target_str) = target.to_str() else {
+        return;
+    };
+    let Some((_, pid_str)) = target_str.rsplit_once('-') else {
+        return;
+    };
+    let Ok(pid) = pid_str.parse::<i32>() else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+
+    let rc = unsafe { libc::kill(pid, 0) };
+    let alive = rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if !alive {
+        debug!("removing stale Chromium SingletonLock for dead pid {pid}");
+        remove_singleton_files(profile_dir);
+        return;
+    }
+
+    if is_orphaned_headless_profile_worker(pid, profile_dir) {
+        warn!("terminating orphaned headless Chromium worker (pid={pid}) holding profile lock");
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(50));
+            let rc2 = unsafe { libc::kill(pid, 0) };
+            let still_alive = rc2 == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !still_alive {
+                break;
             }
         }
+        remove_singleton_files(profile_dir);
     }
+}
+
+fn remove_singleton_files(profile_dir: &Path) {
+    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let _ = fs::remove_file(profile_dir.join(name));
+    }
+}
+
+fn is_orphaned_headless_profile_worker(pid: i32, profile_dir: &Path) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(rparen) = stat.rfind(')') else {
+        return false;
+    };
+    let mut fields = stat[rparen + 1..].split_whitespace();
+    let _state = fields.next();
+    let Some(ppid_str) = fields.next() else {
+        return false;
+    };
+    if ppid_str != "1" {
+        return false;
+    }
+
+    let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let args: Vec<&str> = cmdline_bytes
+        .split(|&b| b == 0)
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .collect();
+    let has_headless = args.contains(&"--headless=new");
+    let expected_dir = format!("--user-data-dir={}", profile_dir.display());
+    let matches_dir = args.iter().any(|a| *a == expected_dir);
+    has_headless && matches_dir
 }
 
 pub struct ChromiumProcess {
@@ -134,7 +208,26 @@ impl ChromiumProcess {
             .arg(format!("--remote-debugging-port={port}"))
             .arg(format!("--user-agent={CHROMIUM_USER_AGENT}"))
             .arg("--autoplay-policy=no-user-gesture-required")
-            .arg("--disable-features=HardwareMediaKeyHandling,MediaSessionService")
+            .arg("--disable-gpu")
+            .arg("--window-size=1,1")
+            .arg("--disable-background-networking")
+            .arg("--disable-component-update")
+            .arg("--disable-default-apps")
+            .arg("--disable-domain-reliability")
+            .arg("--disable-breakpad")
+            .arg("--disable-client-side-phishing-detection")
+            .arg("--disable-hang-monitor")
+            .arg("--disable-translate")
+            .arg("--metrics-recording-only")
+            .arg("--no-pings")
+            .arg("--password-store=basic")
+            .arg("--use-mock-keychain")
+            .arg("--disk-cache-size=16777216")
+            .arg("--media-cache-size=33554432")
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-renderer-backgrounding")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-features=HardwareMediaKeyHandling,MediaSessionService,MediaRouter,Translate,BackForwardCache,OptimizationHints,PaintHolding")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-extensions")
@@ -142,11 +235,11 @@ impl ChromiumProcess {
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
 
         unsafe {
             cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 Ok(())
             });
@@ -184,11 +277,11 @@ impl ChromiumProcess {
             .arg("--no-default-browser-check")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
 
         unsafe {
             cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 Ok(())
             });
@@ -212,7 +305,12 @@ impl ChromiumProcess {
     }
 
     pub fn try_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.pid = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Waits briefly for a clean exit (e.g. after CDP `Browser.close`) before falling back to `shutdown`.
@@ -221,7 +319,7 @@ impl ChromiumProcess {
             self.pid = None;
             return;
         }
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+        match tokio::time::timeout(Duration::from_millis(2500), self.child.wait()).await {
             Ok(Ok(status)) => {
                 debug!("Chromium exited cleanly: {status}");
                 self.pid = None;
@@ -231,7 +329,7 @@ impl ChromiumProcess {
                 self.shutdown().await;
             }
             Err(_) => {
-                debug!("Chromium did not exit within 3s after Browser.close; sending SIGTERM");
+                debug!("Chromium did not exit within 2.5s after Browser.close; sending SIGTERM to pgrp");
                 self.shutdown().await;
             }
         }
@@ -243,19 +341,23 @@ impl ChromiumProcess {
             return;
         }
         if let Some(pid) = self.pid.take() {
+            let pgrp = -(pid as i32);
             unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
+                libc::kill(pgrp, libc::SIGTERM);
             }
-            match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+            match tokio::time::timeout(Duration::from_millis(2500), self.child.wait()).await {
                 Ok(Ok(status)) => {
-                    debug!("Chromium (pid={pid}) exited cleanly: {status}");
+                    debug!("Chromium process group (pgid={pid}) exited cleanly: {status}");
                     return;
                 }
                 Ok(Err(err)) => {
                     warn!("Chromium wait error: {err}");
                 }
                 Err(_) => {
-                    warn!("Chromium (pid={pid}) did not exit on SIGTERM; sending SIGKILL");
+                    warn!("Chromium process group (pgid={pid}) did not exit on SIGTERM; sending SIGKILL");
+                    unsafe {
+                        libc::kill(pgrp, libc::SIGKILL);
+                    }
                 }
             }
         }
@@ -268,7 +370,7 @@ impl Drop for ChromiumProcess {
     fn drop(&mut self) {
         if let Some(pid) = self.pid.take() {
             unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
+                libc::kill(-(pid as i32), libc::SIGTERM);
             }
         }
     }

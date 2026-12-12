@@ -1,9 +1,10 @@
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window,
-    div, img, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, px, rgba,
 };
 
 use crate::model::{Track, format_duration_secs};
@@ -13,7 +14,9 @@ use crate::ui::theme::{
     BORDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
 
-pub fn artwork_view(path: Option<PathBuf>, size_px: f32, radius_px: f32) -> Div {
+pub type ClickCallback = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+pub fn artwork_view(path: Option<Arc<Path>>, size_px: f32, radius_px: f32) -> Div {
     let base = div()
         .w(px(size_px))
         .h(px(size_px))
@@ -55,6 +58,7 @@ pub fn explicit_badge() -> Div {
         .bg(c(BG_BADGE))
         .text_color(c(TEXT_SECONDARY))
         .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
         .child("E")
 }
 
@@ -96,6 +100,11 @@ fn pill_button_inner(
         .hover(move |s| s.bg(c(hover_bg)))
         .text_color(c(text))
         .text_size(px(13.))
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
         .cursor_pointer()
         .flex()
         .items_center()
@@ -141,13 +150,51 @@ pub fn icon_button(
 
 pub fn media_card(
     id: impl Into<ElementId>,
-    artwork_path: Option<PathBuf>,
-    title: String,
-    subtitle: String,
+    artwork_path: Option<Arc<Path>>,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_play: Option<ClickCallback>,
 ) -> AnyElement {
+    let el_id = id.into();
+    let group_name: SharedString = format!("card-grp-{el_id:?}").into();
+    let play_id: SharedString = format!("card-play-{el_id:?}").into();
+
+    let mut cover = div()
+        .relative()
+        .w(px(156.))
+        .h(px(156.))
+        .child(artwork_view(artwork_path, 156.0, 8.0));
+
+    if let Some(play_cb) = on_play {
+        cover = cover.child(
+            div()
+                .id(play_id)
+                .absolute()
+                .bottom_2()
+                .right_2()
+                .w(px(34.))
+                .h(px(34.))
+                .rounded_full()
+                .bg(c(ACCENT))
+                .hover(|s| s.bg(c(ACCENT_HOVER)))
+                .opacity(0.0)
+                .group_hover(group_name.clone(), |s| s.opacity(1.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(move |ev, window, cx| {
+                    cx.stop_propagation();
+                    play_cb(ev, window, cx);
+                })
+                .child(icon(Icon::Play, 15.0, c(TEXT_PRIMARY))),
+        );
+    }
+
     div()
-        .id(id)
+        .id(el_id)
+        .group(group_name)
         .w(px(172.))
         .p_2()
         .rounded(px(10.))
@@ -157,7 +204,7 @@ pub fn media_card(
         .flex_col()
         .gap_2()
         .on_click(on_click)
-        .child(artwork_view(artwork_path, 156.0, 8.0))
+        .child(cover)
         .child(
             div()
                 .flex()
@@ -167,16 +214,17 @@ pub fn media_card(
                 .child(
                     div()
                         .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(c(TEXT_PRIMARY))
                         .truncate()
-                        .child(title),
+                        .child(title.into()),
                 )
                 .child(
                     div()
                         .text_size(px(12.))
                         .text_color(c(TEXT_SECONDARY))
                         .truncate()
-                        .child(subtitle),
+                        .child(subtitle.into()),
                 ),
         )
         .into_any_element()
@@ -187,13 +235,17 @@ pub fn track_row(
     id_prefix: &str,
     row_index: usize,
     track: &Track,
-    artwork_path: Option<PathBuf>,
+    artwork_path: Option<Arc<Path>>,
     is_current: bool,
+    is_playing: bool,
     show_album_col: bool,
-    show_add_to_library: bool,
+    in_library: bool,
     on_play: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_play_next: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_add_library: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    on_play_later: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_add_library: Option<ClickCallback>,
+    on_open_artist: Option<ClickCallback>,
+    on_open_album: Option<ClickCallback>,
 ) -> AnyElement {
     let index_num = if track.track_number > 0 && !show_album_col {
         track.track_number.to_string()
@@ -201,17 +253,19 @@ pub fn track_row(
         (row_index + 1).to_string()
     };
 
+    let row_group: SharedString = format!("{id_prefix}-grp-{row_index}").into();
     let duration_text = format_duration_secs(track.duration_secs());
     let title = track.title.clone();
     let artist = track.artist.clone();
     let album = track.album.clone();
     let explicit = track.explicit;
 
-    let mut right_actions = div()
+    let mut hover_actions = div()
         .flex()
         .items_center()
-        .gap_1p5()
-        .flex_none()
+        .gap_1()
+        .opacity(0.0)
+        .group_hover(row_group.clone(), |s| s.opacity(1.0))
         .child(
             div()
                 .id((SharedString::from(format!("{id_prefix}-next")), row_index))
@@ -228,12 +282,27 @@ pub fn track_row(
                     on_play_next(ev, window, cx);
                 })
                 .child("+Next"),
+        )
+        .child(
+            div()
+                .id((SharedString::from(format!("{id_prefix}-later")), row_index))
+                .px_2()
+                .py(px(3.))
+                .rounded(px(6.))
+                .bg(c(BG_ELEVATED))
+                .hover(|s| s.bg(c(BG_SURFACE_HOVER)).text_color(c(TEXT_PRIMARY)))
+                .text_size(px(11.))
+                .text_color(c(TEXT_SECONDARY))
+                .cursor_pointer()
+                .on_click(move |ev, window, cx| {
+                    cx.stop_propagation();
+                    on_play_later(ev, window, cx);
+                })
+                .child("+Later"),
         );
 
-    if show_add_to_library
-        && let Some(on_add) = on_add_library
-    {
-        right_actions = right_actions.child(
+    if let Some(on_add) = on_add_library {
+        hover_actions = hover_actions.child(
             div()
                 .id((SharedString::from(format!("{id_prefix}-lib")), row_index))
                 .px_2()
@@ -249,6 +318,24 @@ pub fn track_row(
                     on_add(ev, window, cx);
                 })
                 .child("+Lib"),
+        );
+    }
+
+    let mut right_actions = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .flex_none()
+        .child(hover_actions);
+
+    if in_library {
+        right_actions = right_actions.child(
+            div()
+                .w(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Icon::Check, 13.0, c(TEXT_MUTED))),
         );
     }
 
@@ -284,7 +371,12 @@ pub fn track_row(
                     c(TEXT_MUTED)
                 })
                 .child(if is_current {
-                    icon(Icon::Volume2, 14.0, c(ACCENT)).into_any_element()
+                    let kind = if is_playing {
+                        Icon::Volume2
+                    } else {
+                        Icon::Pause
+                    };
+                    icon(kind, 14.0, c(ACCENT)).into_any_element()
                 } else {
                     div().child(index_num).into_any_element()
                 }),
@@ -304,6 +396,11 @@ pub fn track_row(
                 .min_w_0()
                 .truncate()
                 .text_size(px(13.))
+                .font_weight(if is_current {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .text_color(if is_current {
                     c(ACCENT)
                 } else {
@@ -315,6 +412,33 @@ pub fn track_row(
         title_line = title_line.child(explicit_badge());
     }
 
+    let artist_el: AnyElement = if let Some(open_artist) = on_open_artist {
+        div()
+            .id((SharedString::from(format!("{id_prefix}-art")), row_index))
+            .min_w_0()
+            .max_w_full()
+            .truncate()
+            .text_size(px(12.))
+            .text_color(c(TEXT_SECONDARY))
+            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+            .cursor_pointer()
+            .on_click(move |ev, window, cx| {
+                cx.stop_propagation();
+                open_artist(ev, window, cx);
+            })
+            .child(artist)
+            .into_any_element()
+    } else {
+        div()
+            .min_w_0()
+            .max_w_full()
+            .truncate()
+            .text_size(px(12.))
+            .text_color(c(TEXT_SECONDARY))
+            .child(artist)
+            .into_any_element()
+    };
+
     play_region = play_region.child(
         div()
             .flex_1()
@@ -325,26 +449,54 @@ pub fn track_row(
             .child(title_line)
             .child(
                 div()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(c(TEXT_SECONDARY))
-                    .child(artist),
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .child(artist_el),
             ),
     );
 
     if show_album_col {
-        play_region = play_region.child(
+        let album_el: AnyElement = if let Some(open_album) = on_open_album {
             div()
-                .w(px(220.))
-                .flex_none()
+                .id((SharedString::from(format!("{id_prefix}-alb")), row_index))
+                .min_w_0()
+                .max_w_full()
                 .truncate()
                 .text_size(px(12.))
                 .text_color(c(TEXT_SECONDARY))
-                .child(album),
+                .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                .cursor_pointer()
+                .on_click(move |ev, window, cx| {
+                    cx.stop_propagation();
+                    open_album(ev, window, cx);
+                })
+                .child(album)
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(c(TEXT_SECONDARY))
+                .child(album)
+                .into_any_element()
+        };
+
+        play_region = play_region.child(
+            div()
+                .flex_1()
+                .max_w(px(220.))
+                .min_w(px(80.))
+                .flex()
+                .items_center()
+                .child(album_el),
         );
     }
 
     div()
+        .group(row_group)
         .w_full()
         .h(px(54.))
         .px_3()
@@ -352,7 +504,7 @@ pub fn track_row(
         .bg(if is_current {
             c(ACCENT_SOFT)
         } else {
-            c(BG_WINDOW_OR_TRANSPARENT)
+            rgba(0)
         })
         .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
         .flex()
@@ -362,5 +514,3 @@ pub fn track_row(
         .child(right_actions)
         .into_any_element()
 }
-
-const BG_WINDOW_OR_TRANSPARENT: u32 = crate::ui::theme::BG_WINDOW;

@@ -1,11 +1,12 @@
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, rgba,
 };
 
 use crate::model::{BackendCommand, EngineStatus};
-use crate::ui::components::pill_button;
-use crate::ui::icons::{Icon, icon};
+use crate::ui::components::{artwork_view, pill_button, pill_button_icon};
+use crate::ui::icons::{Icon, icon, icon_spinning};
 use crate::ui::theme::{
     ACCENT, ACCENT_SOFT, BG_ELEVATED, BG_SIDEBAR, BG_SURFACE, BG_SURFACE_HOVER, BORDER,
     STATUS_ERROR, STATUS_READY, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
@@ -15,8 +16,15 @@ use crate::ui::{AppleMusicApp, DetailKey, FocusedInput, NavRoute};
 pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> AnyElement {
     let search_focused = app.focused_input == FocusedInput::CatalogSearch;
     let query_empty = app.search_query.is_empty();
+    let search_selected = search_focused && app.select_all_active && !query_empty;
     let search_display = if query_empty {
-        "Search Apple Music…".to_string()
+        if search_focused {
+            "Type to search…".to_string()
+        } else {
+            "Search Apple Music…".to_string()
+        }
+    } else if search_focused && !search_selected {
+        format!("{}|", app.search_query)
     } else {
         app.search_query.clone()
     };
@@ -39,6 +47,7 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
         .cursor_pointer()
         .on_click(cx.listener(|this, _ev, window, cx| {
             this.focused_input = FocusedInput::CatalogSearch;
+            this.select_all_active = false;
             window.focus(&this.focus_handle, cx);
             cx.notify();
         }))
@@ -47,15 +56,32 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(13.))
-                .text_color(if query_empty {
-                    c(TEXT_MUTED)
-                } else {
-                    c(TEXT_PRIMARY)
-                })
-                .child(search_display),
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .truncate()
+                        .rounded(px(3.))
+                        .px(if search_selected { px(3.) } else { px(0.) })
+                        .bg(if search_selected {
+                            c(ACCENT_SOFT)
+                        } else {
+                            rgba(0)
+                        })
+                        .text_size(px(13.))
+                        .text_color(if query_empty {
+                            c(TEXT_MUTED)
+                        } else {
+                            c(TEXT_PRIMARY)
+                        })
+                        .child(search_display),
+                ),
         )
+        .when(app.search_loading, |el| {
+            el.child(icon_spinning(Icon::Loader, 13.0, c(ACCENT)))
+        })
         .when(!query_empty, |el| {
             el.child(
                 div()
@@ -66,9 +92,12 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
                     .items_center()
                     .justify_center()
                     .hover(|s| s.bg(c(BG_ELEVATED)))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                    .on_click(cx.listener(|this, _ev, window, cx| {
                         cx.stop_propagation();
                         this.search_query.clear();
+                        this.select_all_active = false;
+                        this.focused_input = FocusedInput::CatalogSearch;
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))
                     .child(icon(Icon::X, 13.0, c(TEXT_MUTED))),
@@ -90,10 +119,15 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
             .bg(if active {
                 c(ACCENT_SOFT)
             } else {
-                c(BG_SIDEBAR)
+                rgba(0)
             })
             .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
             .text_size(px(13.))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
             .text_color(fg)
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 this.navigate_to(route.clone(), cx);
@@ -103,7 +137,7 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
     };
 
     let active_playlist_id = match &app.active_route {
-        NavRoute::Detail(DetailKey::Playlist { id, .. }) => Some(id.clone()),
+        NavRoute::Detail(DetailKey::Playlist { id, .. }) => Some(id.as_str()),
         _ => None,
     };
 
@@ -123,10 +157,8 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
         );
     } else {
         for (idx, pl) in app.library_playlists.iter().enumerate() {
-            let pl_id = pl.id.clone();
-            let pl_name = pl.name.clone();
-            let is_lib = pl.is_library;
-            let active = active_playlist_id.as_deref() == Some(pl_id.as_str());
+            let active = active_playlist_id == Some(pl.id.as_str());
+            let art_path = app.artwork_for(pl.artwork_url.as_deref(), 80);
             playlists_col = playlists_col.child(
                 div()
                     .id(("sidebar-pl", idx))
@@ -135,40 +167,44 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
                     .rounded(px(7.))
                     .flex()
                     .items_center()
+                    .gap_2()
                     .cursor_pointer()
                     .bg(if active {
                         c(ACCENT_SOFT)
                     } else {
-                        c(BG_SIDEBAR)
+                        rgba(0)
                     })
                     .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
                     .text_size(px(13.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(if active {
                         c(ACCENT)
                     } else {
                         c(TEXT_SECONDARY)
                     })
-                    .truncate()
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.open_playlist(pl_id.clone(), is_lib, pl_name.clone(), cx);
+                        if let Some(pl) = this.library_playlists.get(idx).cloned() {
+                            this.open_playlist(pl.id, pl.is_library, pl.name, cx);
+                        }
                     }))
-                    .child(pl.name.clone()),
+                    .child(artwork_view(art_path, 20.0, 4.0))
+                    .child(div().flex_1().min_w_0().truncate().child(pl.name.clone())),
             );
         }
     }
 
-    let (dot_color, status_text) = match &app.engine_status {
-        EngineStatus::Starting => (STATUS_WARN, "Starting engine…".to_string()),
-        EngineStatus::Ready => (
-            STATUS_READY,
-            if app.is_authorized {
-                format!("Connected · {}", app.storefront_id.to_uppercase())
-            } else {
-                "Preview mode · Guest".to_string()
-            },
+    let (dot_color, status_text): (u32, SharedString) = match &app.engine_status {
+        EngineStatus::Starting => (STATUS_WARN, SharedString::from("Starting engine…")),
+        EngineStatus::Ready => (STATUS_READY, app.connected_label.clone()),
+        EngineStatus::SigningIn => (STATUS_WARN, SharedString::from("Signing in…")),
+        EngineStatus::Error(err) => (
+            STATUS_ERROR,
+            SharedString::from(format!("Engine error: {err}")),
         ),
-        EngineStatus::SigningIn => (STATUS_WARN, "Signing in…".to_string()),
-        EngineStatus::Error(_) => (STATUS_ERROR, "Engine error".to_string()),
     };
 
     let footer = if app.engine_status == EngineStatus::SigningIn {
@@ -183,6 +219,18 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
                     },
                 )),
             )
+    } else if matches!(app.engine_status, EngineStatus::Error(_)) {
+        div().flex().flex_col().gap_1p5().child(
+            pill_button_icon(
+                "reconnect-engine-btn",
+                Icon::RefreshCw,
+                "Reconnect Engine",
+                true,
+            )
+            .on_click(cx.listener(|this, _ev, _window, _cx| {
+                let _ = this.cmd_tx.send(BackendCommand::RestartEngine);
+            })),
+        )
     } else if app.is_authorized {
         div()
             .flex()
@@ -198,7 +246,9 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 let _ = this.cmd_tx.send(BackendCommand::RefreshLibrary);
                                 let _ = this.cmd_tx.send(BackendCommand::FetchHome);
-                                let _ = this.cmd_tx.send(BackendCommand::FetchNewReleases);
+                                let _ = this
+                                    .cmd_tx
+                                    .send(BackendCommand::FetchNewReleases { force: false });
                                 this.set_notification("Refreshing Apple Music Library…", false, cx);
                             })),
                     )
@@ -309,7 +359,14 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(section_label("PLAYLISTS"))
+                        .child(section_label(if app.library_playlists.is_empty() {
+                            SharedString::from("PLAYLISTS")
+                        } else {
+                            SharedString::from(format!(
+                                "PLAYLISTS · {}",
+                                app.library_playlists.len()
+                            ))
+                        }))
                         .child(playlists_col),
                 ),
         )
@@ -346,19 +403,12 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
         .into_any_element()
 }
 
-trait DivExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-}
-
-impl<T> DivExt for T {}
-
-fn section_label(label: &'static str) -> impl IntoElement {
+fn section_label(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .px_2p5()
         .pb_0p5()
         .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(c(TEXT_MUTED))
-        .child(label)
+        .child(label.into())
 }

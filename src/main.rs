@@ -8,6 +8,7 @@ mod ui;
 
 use std::time::Duration;
 
+use futures_util::future::{Either, select};
 use gpui::{
     App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -15,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::model::BackendCommand;
 use crate::ui::AppleMusicApp;
+use crate::ui::icons::EmbeddedIcons;
 
 fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -35,13 +37,23 @@ fn main() {
     let shutdown_tx = backend.cmd_tx.clone();
 
     gpui_platform::application()
+        .with_assets(EmbeddedIcons)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            cx.set_app_identity("apple-music-gpui", "Apple Music");
+
             let shutdown_tx_quit = shutdown_tx.clone();
+            let executor = cx.background_executor().clone();
             cx.on_app_quit(move |_| {
-                let _ = shutdown_tx_quit.send(BackendCommand::Shutdown);
-                async {
-                    std::thread::sleep(Duration::from_millis(500));
+                let (ack_tx, ack_rx) = async_channel::bounded::<()>(1);
+                let _ = shutdown_tx_quit.send(BackendCommand::Shutdown(Some(ack_tx)));
+                let timer = executor.timer(Duration::from_millis(2500));
+                async move {
+                    let recv = std::pin::pin!(ack_rx.recv());
+                    let timeout = std::pin::pin!(timer);
+                    match select(recv, timeout).await {
+                        Either::Left(_) | Either::Right(_) => (),
+                    }
                 }
             })
             .detach();

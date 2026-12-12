@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -29,9 +29,21 @@ struct PendingRequest {
 }
 
 pub struct CdpClient {
-    next_id: AtomicU64,
     tx: mpsc::UnboundedSender<PendingRequest>,
     io_task: JoinHandle<()>,
+}
+
+static CDP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn cdp_http_client() -> Result<&'static reqwest::Client> {
+    if let Some(c) = CDP_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let _ = CDP_HTTP_CLIENT.set(client);
+    Ok(CDP_HTTP_CLIENT.get().expect("initialized CDP HTTP client"))
 }
 
 pub fn is_apple_music_app_url(url: &str) -> bool {
@@ -47,15 +59,15 @@ impl CdpClient {
     where
         F: Fn(&str) -> bool,
     {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()?;
+        let client = cdp_http_client()?;
         let endpoint = format!("http://127.0.0.1:{port}/json/list");
         let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
             if let Ok(resp) = client.get(&endpoint).send().await
-                && let Ok(targets) = resp.json::<Vec<TargetInfo>>().await
+                && resp.status().is_success()
+                && let Ok(bytes) = resp.bytes().await
+                && let Ok(targets) = serde_json::from_slice::<Vec<TargetInfo>>(&bytes)
             {
                 let chosen = targets.into_iter().find(|t| {
                     t.kind == "page" && t.ws_url.is_some() && predicate(&t.url)
@@ -113,6 +125,7 @@ impl CdpClient {
                         };
                         let id = next_wire_id;
                         next_wire_id += 1;
+                        pending.retain(|_, reply| !reply.is_closed());
                         let payload = json!({
                             "id": id,
                             "method": req.method,
@@ -160,7 +173,6 @@ impl CdpClient {
 
         Ok((
             Self {
-                next_id: AtomicU64::new(1),
                 tx: req_tx,
                 io_task,
             },
@@ -169,7 +181,16 @@ impl CdpClient {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let _seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.call_with_timeout(method, params, Duration::from_secs(35))
+            .await
+    }
+
+    pub async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(PendingRequest {
@@ -179,7 +200,7 @@ impl CdpClient {
             })
             .map_err(|_| anyhow!("CDP client is closed"))?;
 
-        let result = tokio::time::timeout(Duration::from_secs(35), reply_rx)
+        let result = tokio::time::timeout(timeout, reply_rx)
             .await
             .with_context(|| format!("CDP call '{method}' timed out"))?
             .map_err(|_| anyhow!("CDP response dropped for '{method}'"))??;
@@ -187,14 +208,24 @@ impl CdpClient {
     }
 
     pub async fn eval_json(&self, expression: &str) -> Result<Value> {
+        self.eval_json_with_timeout(expression, Duration::from_secs(35))
+            .await
+    }
+
+    pub async fn eval_json_with_timeout(
+        &self,
+        expression: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
         let res = self
-            .call(
+            .call_with_timeout(
                 "Runtime.evaluate",
                 json!({
                     "expression": expression,
                     "awaitPromise": true,
                     "returnByValue": true,
                 }),
+                timeout,
             )
             .await?;
 
@@ -228,7 +259,12 @@ impl CdpClient {
 
     pub async fn close(self) {
         self.io_task.abort();
-        let _ = self.io_task.await;
+    }
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        self.io_task.abort();
     }
 }
 
@@ -237,6 +273,10 @@ fn handle_incoming_text(
     pending: &mut HashMap<u64, oneshot::Sender<Result<Value>>>,
     bridge_tx: &mpsc::UnboundedSender<String>,
 ) {
+    if !text.contains("\"id\":") && !text.contains("__gpuiBridge") {
+        return;
+    }
+
     let parsed: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(err) => {
@@ -261,15 +301,14 @@ fn handle_incoming_text(
         return;
     }
 
-    if let Some(method) = parsed.get("method").and_then(|v| v.as_str()) {
-        if method == "Runtime.bindingCalled"
-            && let Some(params) = parsed.get("params")
-            && params.get("name").and_then(|v| v.as_str()) == Some("__gpuiBridge")
-            && let Some(payload) = params.get("payload").and_then(|v| v.as_str())
-        {
-            trace!("__gpuiBridge payload: {}", payload);
-            let _ = bridge_tx.send(payload.to_string());
-        }
+    if let Some(method) = parsed.get("method").and_then(|v| v.as_str())
+        && method == "Runtime.bindingCalled"
+        && let Some(params) = parsed.get("params")
+        && params.get("name").and_then(|v| v.as_str()) == Some("__gpuiBridge")
+        && let Some(payload) = params.get("payload").and_then(|v| v.as_str())
+    {
+        trace!("__gpuiBridge payload: {}", payload);
+        let _ = bridge_tx.send(payload.to_string());
     }
 }
 

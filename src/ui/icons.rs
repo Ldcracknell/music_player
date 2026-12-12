@@ -1,4 +1,10 @@
-use gpui::{IntoElement, Rgba, Styled, px, svg};
+use std::borrow::Cow;
+use std::time::Duration;
+
+use gpui::{
+    AssetSource, IntoElement, Result, Rgba, SharedString, Styled, TimedTransformation,
+    Transformation, px, svg,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -22,6 +28,10 @@ pub enum Icon {
     ListMusic,
     MicVocal,
     Plus,
+    Check,
+    Trash2,
+    ArrowUpDown,
+    Clock,
     Home,
     Sparkles,
     RefreshCw,
@@ -31,6 +41,74 @@ pub enum Icon {
 }
 
 impl Icon {
+    pub const ALL: [Self; 30] = [
+        Self::Music,
+        Self::Music2,
+        Self::Search,
+        Self::X,
+        Self::ChevronLeft,
+        Self::ChevronRight,
+        Self::Play,
+        Self::Pause,
+        Self::Loader,
+        Self::SkipBack,
+        Self::SkipForward,
+        Self::Shuffle,
+        Self::Repeat,
+        Self::Repeat1,
+        Self::VolumeX,
+        Self::Volume1,
+        Self::Volume2,
+        Self::ListMusic,
+        Self::MicVocal,
+        Self::Plus,
+        Self::Check,
+        Self::Trash2,
+        Self::ArrowUpDown,
+        Self::Clock,
+        Self::Home,
+        Self::Sparkles,
+        Self::RefreshCw,
+        Self::TrendingUp,
+        Self::Disc3,
+        Self::Users,
+    ];
+
+    pub const fn asset_path(self) -> &'static str {
+        match self {
+            Self::Music => "icons/music.svg",
+            Self::Music2 => "icons/music-2.svg",
+            Self::Search => "icons/search.svg",
+            Self::X => "icons/x.svg",
+            Self::ChevronLeft => "icons/chevron-left.svg",
+            Self::ChevronRight => "icons/chevron-right.svg",
+            Self::Play => "icons/play.svg",
+            Self::Pause => "icons/pause.svg",
+            Self::Loader => "icons/loader.svg",
+            Self::SkipBack => "icons/skip-back.svg",
+            Self::SkipForward => "icons/skip-forward.svg",
+            Self::Shuffle => "icons/shuffle.svg",
+            Self::Repeat => "icons/repeat.svg",
+            Self::Repeat1 => "icons/repeat-1.svg",
+            Self::VolumeX => "icons/volume-x.svg",
+            Self::Volume1 => "icons/volume-1.svg",
+            Self::Volume2 => "icons/volume-2.svg",
+            Self::ListMusic => "icons/list-music.svg",
+            Self::MicVocal => "icons/mic-vocal.svg",
+            Self::Plus => "icons/plus.svg",
+            Self::Check => "icons/check.svg",
+            Self::Trash2 => "icons/trash-2.svg",
+            Self::ArrowUpDown => "icons/arrow-up-down.svg",
+            Self::Clock => "icons/clock.svg",
+            Self::Home => "icons/home.svg",
+            Self::Sparkles => "icons/sparkles.svg",
+            Self::RefreshCw => "icons/refresh-cw.svg",
+            Self::TrendingUp => "icons/trending-up.svg",
+            Self::Disc3 => "icons/disc-3.svg",
+            Self::Users => "icons/users.svg",
+        }
+    }
+
     pub const fn svg_bytes(self) -> &'static [u8] {
         match self {
             Self::Music => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"##,
@@ -53,6 +131,10 @@ impl Icon {
             Self::ListMusic => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/></svg>"##,
             Self::MicVocal => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 7.601-5.994 8.19a1 1 0 0 0 .1 1.298l.817.818a1 1 0 0 0 1.314.087L15.09 12"/><path d="M16.5 21.174C15.5 20.5 14.372 20 13 20c-2.058 0-3.928 2.356-6 2-2.072-.356-2.775-3.369-1.5-4.5"/><circle cx="16" cy="7" r="5"/></svg>"##,
             Self::Plus => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"##,
+            Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"##,
+            Self::Trash2 => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>"##,
+            Self::ArrowUpDown => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>"##,
+            Self::Clock => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>"##,
             Self::Home => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>"##,
             Self::Sparkles => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg>"##,
             Self::RefreshCw => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"##,
@@ -63,13 +145,50 @@ impl Icon {
     }
 }
 
+pub struct EmbeddedIcons;
+
+impl AssetSource for EmbeddedIcons {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        for ic in Icon::ALL {
+            if ic.asset_path() == path {
+                return Ok(Some(Cow::Borrowed(ic.svg_bytes())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        if path.is_empty() || path == "icons" {
+            Ok(Icon::ALL
+                .iter()
+                .map(|ic| SharedString::new_static(ic.asset_path()))
+                .collect())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
 pub fn icon(kind: Icon, size_px: f32, color: Rgba) -> impl IntoElement {
     svg()
-        .data(kind.svg_bytes())
+        .path(SharedString::new_static(kind.asset_path()))
         .w(px(size_px))
         .h(px(size_px))
         .flex_none()
         .text_color(color)
+}
+
+pub fn icon_spinning(kind: Icon, size_px: f32, color: Rgba) -> impl IntoElement {
+    svg()
+        .path(SharedString::new_static(kind.asset_path()))
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_none()
+        .text_color(color)
+        .with_timed_transformation(TimedTransformation::rotation(
+            Duration::from_millis(900),
+            Transformation::default(),
+        ))
 }
 
 #[cfg(test)]
@@ -78,35 +197,8 @@ mod tests {
 
     #[test]
     fn test_all_lucide_svgs_valid() {
-        let all = [
-            Icon::Music,
-            Icon::Music2,
-            Icon::Search,
-            Icon::X,
-            Icon::ChevronLeft,
-            Icon::ChevronRight,
-            Icon::Play,
-            Icon::Pause,
-            Icon::Loader,
-            Icon::SkipBack,
-            Icon::SkipForward,
-            Icon::Shuffle,
-            Icon::Repeat,
-            Icon::Repeat1,
-            Icon::VolumeX,
-            Icon::Volume1,
-            Icon::Volume2,
-            Icon::ListMusic,
-            Icon::MicVocal,
-            Icon::Plus,
-            Icon::Home,
-            Icon::Sparkles,
-            Icon::RefreshCw,
-            Icon::TrendingUp,
-            Icon::Disc3,
-            Icon::Users,
-        ];
-        for ic in all {
+        let source = EmbeddedIcons;
+        for ic in Icon::ALL {
             let text = std::str::from_utf8(ic.svg_bytes()).expect("utf-8 svg");
             assert!(text.starts_with("<svg "), "missing <svg prefix for {ic:?}");
             assert!(text.ends_with("</svg>"), "missing </svg> suffix for {ic:?}");
@@ -114,6 +206,9 @@ mod tests {
                 text.contains(r#"viewBox="0 0 24 24""#),
                 "missing 24x24 viewBox for {ic:?}"
             );
+            let loaded = source.load(ic.asset_path()).unwrap().expect("embedded asset");
+            assert_eq!(loaded.as_ref(), ic.svg_bytes());
         }
+        assert!(source.load("icons/nonexistent.svg").unwrap().is_none());
     }
 }
