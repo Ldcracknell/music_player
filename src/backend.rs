@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
+use gpui::SharedString;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -12,21 +13,27 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crate::cache::{
-    ArtworkCache, AuthSession, LibraryCache, SavedCookie, app_data_dir, clear_auth_session,
-    ensure_private_dir, keys, load_auth_session, save_auth_session,
+    ArtworkCache, AuthSession, LibraryCache, SavedCookie, StartupCacheData, app_data_dir,
+    clear_auth_session, ensure_private_dir, jwt_has_remaining_ttl, keys, load_auth_session,
+    save_auth_session,
 };
 use crate::cdp::{CdpClient, is_apple_music_app_url};
 use crate::chromium::{ChromiumProcess, pick_free_port};
 use crate::model::{
     Album, Artist, BackendCommand, BackendEvent, ChartsFeed, DetailContent, EngineStatus, HomeFeed,
-    NewReleasesFeed, PlaybackSnapshot, Playlist, RepeatMode, SearchResults, Track, TrackLyrics,
-    artwork_cache_key, artwork_cache_key_u64, parse_ttml_lyrics,
+    NewReleasesFeed, PlaybackSnapshot, PlaybackState, Playlist, RepeatMode, SearchResults,
+    ShuffleMode, Track, TrackLyrics, artwork_cache_key_u64, effective_artwork_bucket,
+    parse_ttml_lyrics,
 };
 use crate::mpris::MprisService;
 
 const MUSICKIT_BRIDGE_JS: &str = include_str!("musickit_bridge.js");
+const MAX_LYRICS_MEMORY_ENTRIES: usize = 64;
+const MAX_EMPTY_LYRICS_ENTRIES: usize = 256;
+const DEV_TOKEN_MIN_TTL_SECS: u64 = 3600;
+const LIB_REFRESH_SKIP_AGE_SECS: u64 = 1200;
 
-const MAX_LYRICS_MEMORY_ENTRIES: usize = 100;
+const MINIMAL_SHELL_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><script src=\"https://js-cdn.music.apple.com/musickit/v3/amp/musickit.js\"></script></head><body></body></html>";
 
 const BLOCKED_HEADLESS_URLS: &[&str] = &[
     "*.jpg",
@@ -71,9 +78,10 @@ pub fn start_backend() -> BackendHandle {
     std::thread::Builder::new()
         .name("am-backend".to_string())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .worker_threads(4)
+                .max_blocking_threads(4)
+                .thread_stack_size(512 * 1024)
                 .build()
             {
                 Ok(rt) => rt,
@@ -91,6 +99,109 @@ pub fn start_backend() -> BackendHandle {
     BackendHandle { cmd_tx, event_rx }
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn extract_index_asset_path(html: &str) -> Option<&str> {
+    for prefix in ["\"/assets/index", "'/assets/index"] {
+        let mut search_from = 0;
+        while let Some(rel_idx) = html[search_from..].find(prefix) {
+            let quote = prefix.as_bytes()[0] as char;
+            let path_start = search_from + rel_idx + 1;
+            if let Some(end_rel) = html[path_start..].find(quote) {
+                let cand = &html[path_start..path_start + end_rel];
+                if cand.ends_with(".js")
+                    && cand.len() < 128
+                    && !cand.bytes().any(|b| b.is_ascii_whitespace() || b == b'<' || b == b'>')
+                {
+                    return Some(cand);
+                }
+            }
+            search_from = path_start;
+        }
+    }
+    None
+}
+
+fn extract_dev_jwt(js_text: &str) -> Option<&str> {
+    const JWT_PREFIX: &str = "eyJ";
+    for (idx, _) in js_text.match_indices(JWT_PREFIX) {
+        let tail = &js_text[idx..];
+        let end = tail
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+            .unwrap_or(tail.len());
+        let cand = &tail[..end];
+        if cand.len() >= 80
+            && cand.bytes().filter(|&b| b == b'.').count() == 2
+            && jwt_has_remaining_ttl(cand, DEV_TOKEN_MIN_TTL_SECS)
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+async fn try_fetch_dev_token(client: &reqwest::Client, storefront: &str) -> Result<String> {
+    let sf = if storefront.is_empty() {
+        "us"
+    } else {
+        storefront
+    };
+    let search_url = format!("https://music.apple.com/{sf}/search");
+    let html = tokio::time::timeout(Duration::from_secs(6), async {
+        client.get(&search_url).send().await?.error_for_status()?.text().await
+    })
+    .await
+    .map_err(|_| anyhow!("timed out fetching music.apple.com/{sf}/search"))??;
+
+    let asset_path = extract_index_asset_path(&html)
+        .ok_or_else(|| anyhow!("failed to locate /assets/index*.js bundle"))?;
+    let asset_url = format!("https://music.apple.com{asset_path}");
+    let js_text = tokio::time::timeout(Duration::from_secs(8), async {
+        client.get(&asset_url).send().await?.error_for_status()?.text().await
+    })
+    .await
+    .map_err(|_| anyhow!("timed out fetching {asset_url}"))??;
+
+    let token = extract_dev_jwt(&js_text)
+        .ok_or_else(|| anyhow!("developer JWT not found in {asset_path}"))?;
+    Ok(token.to_string())
+}
+
+#[derive(Deserialize)]
+struct StorefrontStatus {
+    #[serde(default)]
+    is_authorized: bool,
+    #[serde(default)]
+    storefront_id: String,
+    #[serde(default)]
+    country_code: String,
+    #[serde(default)]
+    preview_only: bool,
+}
+
 struct HeadlessEngine {
     proc: ChromiumProcess,
     cdp: Arc<CdpClient>,
@@ -102,11 +213,22 @@ impl HeadlessEngine {
         profile_dir: &Path,
         saved_auth: Option<&AuthSession>,
         preferred_storefront: Option<&str>,
+        cached_dev_token: Option<&str>,
+        http_client: Option<&reqwest::Client>,
+        cache: Option<&LibraryCache>,
     ) -> Result<Self> {
         let port = pick_free_port()?;
-        let mut proc = ChromiumProcess::spawn_headless(profile_dir, port)?;
+        let mut proc = ChromiumProcess::spawn_headless(profile_dir, port).await?;
 
-        let init_res = Self::attach_and_init(port, saved_auth, preferred_storefront).await;
+        let init_res = Self::attach_and_init(
+            port,
+            saved_auth,
+            preferred_storefront,
+            cached_dev_token,
+            http_client,
+            cache,
+        )
+        .await;
         match init_res {
             Ok((cdp, bridge_rx)) => Ok(Self {
                 proc,
@@ -120,63 +242,196 @@ impl HeadlessEngine {
         }
     }
 
+    async fn inject_saved_cookies(cdp: &CdpClient, auth: &AuthSession) {
+        let cookies_payload = build_cdp_cookie_payload(auth);
+        if cookies_payload.is_empty() {
+            return;
+        }
+        if let Err(err) = cdp
+            .call("Storage.setCookies", json!({ "cookies": cookies_payload }))
+            .await
+        {
+            debug!("Storage.setCookies failed ({err:#}); falling back to Network.setCookies");
+            let _ = cdp
+                .call(
+                    "Network.enable",
+                    json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 0 }),
+                )
+                .await;
+            if let Err(err2) = cdp
+                .call("Network.setCookies", json!({ "cookies": cookies_payload }))
+                .await
+            {
+                debug!("Network.setCookies warning on boot: {err2:#}");
+            }
+            let _ = cdp.call("Network.disable", json!({})).await;
+        }
+    }
+
+    async fn try_boot_minimal_shell(
+        cdp: &CdpClient,
+        shell_b64: &str,
+        sf: &str,
+        dev_token: &str,
+    ) -> Result<()> {
+        cdp.set_shell_fulfill_html(Some(shell_b64.to_string()));
+        cdp.call(
+            "Fetch.enable",
+            json!({
+                "patterns": [{
+                    "urlPattern": "https://music.apple.com/__gpui_shell/*",
+                    "requestStage": "Request"
+                }]
+            }),
+        )
+        .await?;
+
+        let res: Result<()> = async {
+            let url = format!("https://music.apple.com/__gpui_shell/{sf}");
+            cdp.call("Page.navigate", json!({ "url": url })).await?;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut poll_ms = 40u64;
+            loop {
+                let loaded = cdp
+                    .eval_as::<bool>(
+                        "Boolean(window.MusicKit && typeof window.MusicKit.configure === 'function')",
+                    )
+                    .await
+                    .unwrap_or(false);
+                if loaded {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(anyhow!("timed out waiting for MusicKit.configure in shell"));
+                }
+                tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                poll_ms = (poll_ms + 30).min(120);
+            }
+
+            let tok_json = serde_json::to_string(dev_token)?;
+            let sf_json = serde_json::to_string(sf)?;
+            let cfg_expr = format!(
+                "(async () => {{ \
+                    await window.MusicKit.configure({{ \
+                        developerToken: {tok_json}, \
+                        app: {{ name: 'Apple Music', build: '1.0' }}, \
+                        storefrontId: {sf_json} \
+                    }}); \
+                    return Boolean(window.MusicKit.getInstance()); \
+                }})()"
+            );
+            let ok = cdp.eval_as::<bool>(&cfg_expr).await?;
+            if !ok {
+                return Err(anyhow!("MusicKit.configure did not produce an instance"));
+            }
+            cdp.eval_void(MUSICKIT_BRIDGE_JS)
+                .await
+                .context("inject musickit_bridge.js")?;
+            Ok(())
+        }
+        .await;
+
+        let _ = cdp.call("Fetch.disable", json!({})).await;
+        cdp.set_shell_fulfill_html(None);
+        res
+    }
+
     async fn attach_and_init(
         port: u16,
         saved_auth: Option<&AuthSession>,
         preferred_storefront: Option<&str>,
+        cached_dev_token: Option<&str>,
+        http_client: Option<&reqwest::Client>,
+        cache: Option<&LibraryCache>,
     ) -> Result<(CdpClient, UnboundedReceiver<String>)> {
         let ws_url = CdpClient::wait_for_page_ws_url(port, None, Duration::from_secs(15)).await?;
         let (cdp, bridge_rx) = CdpClient::connect(&ws_url).await?;
 
-        cdp.call(
-            "Network.enable",
-            json!({
-                "maxTotalBufferSize": 0,
-                "maxResourceBufferSize": 0,
-                "maxPostDataSize": 0,
-            }),
-        )
-        .await?;
-        cdp.call(
-            "Network.setBlockedURLs",
-            json!({ "urls": BLOCKED_HEADLESS_URLS }),
-        )
-        .await?;
-
         if let Some(auth) = saved_auth {
-            let cookies_payload = build_cdp_cookie_payload(auth);
-            if !cookies_payload.is_empty()
-                && let Err(err) = cdp
-                    .call("Network.setCookies", json!({ "cookies": cookies_payload }))
-                    .await
-            {
-                debug!("Network.setCookies warning on boot: {err:#}");
-            }
+            Self::inject_saved_cookies(&cdp, auth).await;
         }
 
         cdp.call("Runtime.enable", json!({})).await?;
         cdp.call("Runtime.addBinding", json!({ "name": "__gpuiBridge" }))
             .await?;
 
-        let initial_sf = saved_auth
+        let sf = saved_auth
             .map(|a| a.storefront_id.as_str())
-            .filter(|s| !s.is_empty() && *s != "us")
-            .or_else(|| preferred_storefront.filter(|s| !s.is_empty() && *s != "us"));
-        let initial_url = match initial_sf {
-            Some(sf) => format!("https://music.apple.com/{sf}/search"),
-            None => "https://music.apple.com/".to_string(),
-        };
-        cdp.call("Page.navigate", json!({ "url": initial_url }))
+            .filter(|s| !s.is_empty())
+            .or_else(|| preferred_storefront.filter(|s| !s.is_empty()))
+            .unwrap_or("us");
+
+        let mut resolved_dev_token: Option<String> = cached_dev_token
+            .filter(|t| jwt_has_remaining_ttl(t, DEV_TOKEN_MIN_TTL_SECS))
+            .map(ToOwned::to_owned);
+
+        if resolved_dev_token.is_none()
+            && let Some(client) = http_client
+        {
+            match try_fetch_dev_token(client, sf).await {
+                Ok(tok) => {
+                    if let Some(c) = cache {
+                        c.set_meta_batch_async(vec![(keys::META_DEV_TOKEN, tok.clone())]);
+                    }
+                    resolved_dev_token = Some(tok);
+                }
+                Err(err) => {
+                    debug!("dev token HTTP fetch failed ({err:#}); will fall back to full site");
+                }
+            }
+        }
+
+        let shell_b64 = encode_base64(MINIMAL_SHELL_HTML.as_bytes());
+        let mut used_shell = false;
+        if let Some(ref dev_token) = resolved_dev_token {
+            match Self::try_boot_minimal_shell(&cdp, &shell_b64, sf, dev_token).await {
+                Ok(()) => {
+                    used_shell = true;
+                    info!("booted MusicKit via minimal shell (sf={sf})");
+                }
+                Err(err) => {
+                    warn!("minimal shell boot failed ({err:#}); falling back to full site");
+                }
+            }
+        }
+
+        if !used_shell {
+            cdp.call(
+                "Network.enable",
+                json!({
+                    "maxTotalBufferSize": 0,
+                    "maxResourceBufferSize": 0,
+                    "maxPostDataSize": 0,
+                }),
+            )
+            .await?;
+            cdp.call(
+                "Network.setBlockedURLs",
+                json!({ "urls": BLOCKED_HEADLESS_URLS }),
+            )
             .await?;
 
-        wait_for_musickit_and_inject_bridge(&cdp).await?;
+            let initial_url = if sf != "us" {
+                format!("https://music.apple.com/{sf}/search")
+            } else {
+                "https://music.apple.com/".to_string()
+            };
+            cdp.call("Page.navigate", json!({ "url": initial_url }))
+                .await?;
+            wait_for_musickit_and_inject_bridge(&cdp).await?;
+            let _ = cdp.eval_void("window.__gpuiAm.pruneSpaDom()").await;
+            let _ = cdp.call("Network.disable", json!({})).await;
+        }
 
         if let Some(auth) = saved_auth
             && !auth.music_user_token.is_empty()
         {
             if !wait_for_js_authorized(&cdp, Duration::from_secs(2)).await {
-                let tok_s = serde_json::to_string(&auth.music_user_token).unwrap_or_else(|_| "\"\"".into());
-                let sf_s = serde_json::to_string(&auth.storefront_id).unwrap_or_else(|_| "\"\"".into());
+                let tok_s = serde_json::to_string(&auth.music_user_token)
+                    .unwrap_or_else(|_| "\"\"".into());
+                let sf_s =
+                    serde_json::to_string(&auth.storefront_id).unwrap_or_else(|_| "\"\"".into());
                 let _ = cdp
                     .eval_void(&format!("window.__gpuiAm.applySavedAuth({tok_s}, {sf_s})"))
                     .await;
@@ -192,8 +447,8 @@ impl HeadlessEngine {
 
         // Self-heal storefront mismatch (e.g. account is on 'gb' while page loaded '/us/')
         // which otherwise forces MusicKit into 90-second previewOnly mode.
-        if let Ok(sf_val) = cdp
-            .eval_json(
+        if let Ok(Some(st)) = cdp
+            .eval_as::<Option<StorefrontStatus>>(
                 "(() => {
                     try {
                         const mk = window.MusicKit && window.MusicKit.getInstance ? window.MusicKit.getInstance() : null;
@@ -209,30 +464,40 @@ impl HeadlessEngine {
                 })()",
             )
             .await
-            && let Some(obj) = sf_val.as_object()
+            && st.is_authorized
+            && !st.country_code.is_empty()
+            && (st.storefront_id != st.country_code || st.preview_only)
         {
-            let is_authed = obj.get("is_authorized").and_then(|v| v.as_bool()).unwrap_or(false);
-            let sf_id = obj.get("storefront_id").and_then(|v| v.as_str()).unwrap_or("");
-            let country = obj.get("country_code").and_then(|v| v.as_str()).unwrap_or("");
-            let preview_only = obj.get("preview_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let country = &st.country_code;
+            info!(
+                "aligning MusicKit storefront {} -> {} (preview_only={})",
+                st.storefront_id, country, st.preview_only
+            );
 
-            if is_authed && !country.is_empty() && (sf_id != country || preview_only) {
-                info!(
-                    "aligning MusicKit storefront {} -> {} (preview_only={})",
-                    sf_id, country, preview_only
-                );
+            let aligned = if used_shell && let Some(ref dev_token) = resolved_dev_token {
+                Self::try_boot_minimal_shell(&cdp, &shell_b64, country, dev_token)
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
+
+            if !aligned {
                 let target_url = format!("https://music.apple.com/{country}/search");
                 let _ = cdp.call("Page.navigate", json!({ "url": target_url })).await;
                 wait_for_musickit_and_inject_bridge(&cdp).await?;
-                let _ = wait_for_js_authorized(&cdp, Duration::from_secs(2)).await;
+                let _ = cdp.eval_void("window.__gpuiAm.pruneSpaDom()").await;
+            }
+            let _ = wait_for_js_authorized(&cdp, Duration::from_secs(2)).await;
 
-                if let Some(auth) = saved_auth
-                    && auth.storefront_id != country
-                {
-                    let mut updated = auth.clone();
-                    updated.storefront_id = country.to_string();
+            if let Some(auth) = saved_auth
+                && auth.storefront_id != *country
+            {
+                let mut updated = auth.clone();
+                updated.storefront_id = country.clone();
+                tokio::task::spawn_blocking(move || {
                     let _ = save_auth_session(&updated);
-                }
+                });
             }
         }
 
@@ -249,17 +514,16 @@ impl HeadlessEngine {
 }
 
 async fn wait_for_musickit_and_inject_bridge(cdp: &CdpClient) -> Result<()> {
-    // Allow navigation to settle before polling the new page context.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let ready = cdp
-            .eval_json(
-                "(() => { try { return Boolean(window.MusicKit && window.MusicKit.getInstance()); } catch (_) { return false; } })()",
+            .eval_as::<bool>(
+                "Boolean(window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance())",
             )
             .await
-            .unwrap_or(Value::Bool(false));
-        if ready.as_bool() == Some(true) {
+            .unwrap_or(false);
+        if ready {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -267,7 +531,7 @@ async fn wait_for_musickit_and_inject_bridge(cdp: &CdpClient) -> Result<()> {
                 "Timed out waiting for MusicKit.getInstance() in headless Chromium"
             ));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     cdp.eval_void(MUSICKIT_BRIDGE_JS)
@@ -299,7 +563,6 @@ fn build_cdp_cookie_payload_at(auth: &AuthSession, now_secs: f64) -> Vec<Value> 
     let mut has_itua = false;
 
     for c in &auth.cookies {
-        // Skip cookies whose explicit expiration has already passed.
         if c.expires > 0.0 && c.expires <= now_secs {
             continue;
         }
@@ -355,10 +618,10 @@ async fn wait_for_js_authorized(cdp: &CdpClient, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let authed = cdp
-            .eval_json("(() => { try { return Boolean(window.MusicKit && window.MusicKit.getInstance() && window.MusicKit.getInstance().isAuthorized); } catch (_) { return false; } })()")
+            .eval_as::<bool>(
+                "Boolean(window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance()?.isAuthorized)",
+            )
             .await
-            .ok()
-            .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if authed {
             return true;
@@ -366,68 +629,124 @@ async fn wait_for_js_authorized(cdp: &CdpClient, timeout: Duration) -> bool {
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
     }
 }
 
+#[derive(Deserialize)]
+struct StorageCookiesResp {
+    #[serde(default)]
+    cookies: Vec<CdpCookieRaw>,
+}
+
+#[derive(Deserialize)]
+struct CdpCookieRaw {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    domain: String,
+    #[serde(default = "default_cookie_path")]
+    path: String,
+    #[serde(default = "default_true")]
+    secure: bool,
+    #[serde(default, rename = "httpOnly")]
+    http_only: bool,
+    #[serde(default = "default_neg_one")]
+    expires: f64,
+}
+
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_neg_one() -> f64 {
+    -1.0
+}
+
+fn is_apple_cookie_domain(domain: &str) -> bool {
+    let dom = domain.trim_start_matches('.');
+    dom == "apple.com" || dom.ends_with(".apple.com")
+}
+
 async fn fetch_cdp_cookies(cdp: &CdpClient) -> Result<Vec<SavedCookie>> {
-    let res = cdp
-        .call(
-            "Network.getCookies",
-            json!({
-                "urls": [
-                    "https://music.apple.com",
-                    "https://apple.com",
-                    "https://api.music.apple.com",
-                    "https://amp-api.music.apple.com",
-                    "https://play.itunes.apple.com"
-                ]
-            }),
-        )
-        .await?;
-
-    let arr = res
-        .get("cookies")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+    let raw = cdp.call("Storage.getCookies", json!({})).await?;
+    let parsed: StorageCookiesResp =
+        serde_json::from_str(raw.get()).context("decode Storage.getCookies")?;
+    let mut out = Vec::new();
+    for c in parsed.cookies {
+        if c.name.is_empty() || !is_apple_cookie_domain(&c.domain) {
             continue;
-        };
-        let Some(value) = item.get("value").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(domain) = item.get("domain").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let path = item
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("/")
-            .to_string();
-        let secure = item.get("secure").and_then(|v| v.as_bool()).unwrap_or(true);
-        let http_only = item
-            .get("httpOnly")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let expires = item
-            .get("expires")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(-1.0);
+        }
         out.push(SavedCookie {
-            name: name.to_string(),
-            value: value.to_string(),
-            domain: domain.to_string(),
-            path,
-            secure,
-            http_only,
-            expires,
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            secure: c.secure,
+            http_only: c.http_only,
+            expires: c.expires,
         });
     }
     Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BridgePlaybackSnapshot {
+    pub state: PlaybackState,
+    pub now_playing: Option<Track>,
+    pub current_time_secs: f64,
+    pub duration_secs: f64,
+    pub volume: f64,
+    pub shuffle: ShuffleMode,
+    pub repeat: RepeatMode,
+    pub queue: Arc<[Track]>,
+    pub queue_position: usize,
+    pub queue_changed: bool,
+}
+
+impl Default for BridgePlaybackSnapshot {
+    fn default() -> Self {
+        Self {
+            state: PlaybackState::None,
+            now_playing: None,
+            current_time_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 0.75,
+            shuffle: ShuffleMode::Off,
+            repeat: RepeatMode::None,
+            queue: Arc::from([]),
+            queue_position: 0,
+            queue_changed: true,
+        }
+    }
+}
+
+impl BridgePlaybackSnapshot {
+    fn into_snapshot(self, prev_queue: &Arc<[Track]>) -> PlaybackSnapshot {
+        let queue = if self.queue_changed {
+            self.queue
+        } else {
+            Arc::clone(prev_queue)
+        };
+        PlaybackSnapshot {
+            state: self.state,
+            now_playing: self.now_playing,
+            current_time_secs: self.current_time_secs,
+            duration_secs: self.duration_secs,
+            volume: self.volume,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+            queue,
+            queue_position: self.queue_position,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -438,7 +757,7 @@ struct BridgeAuthInfo {
     storefront_id: String,
     #[serde(default)]
     preview_only: bool,
-    snapshot: Option<PlaybackSnapshot>,
+    snapshot: Option<BridgePlaybackSnapshot>,
 }
 
 fn default_storefront() -> String {
@@ -449,7 +768,7 @@ fn default_storefront() -> String {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BridgePushEvent {
     Snapshot {
-        snapshot: Box<PlaybackSnapshot>,
+        snapshot: Box<BridgePlaybackSnapshot>,
     },
     Time {
         current_time_secs: f64,
@@ -476,63 +795,87 @@ struct BackendState {
     artwork: Option<ArtworkCache>,
     event_tx: async_channel::Sender<BackendEvent>,
     cmd_tx: UnboundedSender<BackendCommand>,
-    mpris_art_tx: UnboundedSender<(String, PathBuf)>,
+    mpris_art_tx: UnboundedSender<(SharedString, Arc<Path>)>,
     lyrics_done_tx: UnboundedSender<TrackLyrics>,
     mpris: Option<MprisService>,
     snapshot: PlaybackSnapshot,
     is_authorized: bool,
     storefront_id: String,
     preview_only: bool,
+    dev_token: Option<String>,
     saved_volume: f64,
     saved_shuffle: Option<bool>,
     saved_repeat: Option<RepeatMode>,
     pending_vol_save: Option<(f64, Instant)>,
     syncing_library: Arc<AtomicBool>,
-    lyrics_cache: HashMap<String, TrackLyrics>,
-    last_lyrics_track_id: Option<String>,
+    lyrics_cache: HashMap<SharedString, Arc<TrackLyrics>>,
+    lyrics_order: VecDeque<SharedString>,
+    empty_lyrics: HashSet<SharedString>,
+    empty_lyrics_order: VecDeque<SharedString>,
+    last_lyrics_track_id: Option<SharedString>,
 }
 
 impl BackendState {
-    fn insert_lyrics_cache(&mut self, track_key: String, lyrics: TrackLyrics) {
-        if self.lyrics_cache.len() >= MAX_LYRICS_MEMORY_ENTRIES
-            && !self.lyrics_cache.contains_key(&track_key)
-            && let Some(oldest) = self.lyrics_cache.keys().next().cloned()
-        {
-            self.lyrics_cache.remove(&oldest);
+    fn insert_lyrics_cache(&mut self, track_key: SharedString, lyrics: Arc<TrackLyrics>) {
+        if !self.lyrics_cache.contains_key(&track_key) {
+            while self.lyrics_cache.len() >= MAX_LYRICS_MEMORY_ENTRIES {
+                if let Some(oldest) = self.lyrics_order.pop_front() {
+                    self.lyrics_cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.lyrics_order.push_back(track_key.clone());
         }
         self.lyrics_cache.insert(track_key, lyrics);
     }
 
-    async fn handle_snapshot(&mut self, snap: PlaybackSnapshot) {
-        let now_track_id = snap
+    fn record_empty_lyrics(&mut self, track_key: SharedString) {
+        if self.empty_lyrics.insert(track_key.clone()) {
+            self.empty_lyrics_order.push_back(track_key);
+            while self.empty_lyrics_order.len() > MAX_EMPTY_LYRICS_ENTRIES {
+                if let Some(oldest) = self.empty_lyrics_order.pop_front() {
+                    self.empty_lyrics.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    async fn handle_snapshot(&mut self, raw_snap: BridgePlaybackSnapshot) {
+        let snap = raw_snap.into_snapshot(&self.snapshot.queue);
+        let now_track_id: Option<SharedString> = snap
             .now_playing
             .as_ref()
-            .map(|t| t.effective_play_id().to_string());
+            .map(|t| SharedString::from(t.effective_play_id()));
+        let track_changed = now_track_id != self.last_lyrics_track_id;
 
-        let mut mpris_art_path: Option<PathBuf> = None;
+        let mut mpris_art_path: Option<Arc<Path>> = None;
 
-        if let Some(artwork) = &self.artwork
+        if track_changed
+            && let Some(artwork) = &self.artwork
             && let Some(track) = &snap.now_playing
             && let Some(url) = &track.artwork_url
         {
-            let play_id = track.effective_play_id().to_string();
+            let play_id = SharedString::from(track.effective_play_id());
             if let Some(existing) = artwork.lookup_existing(url, 300) {
-                let key = artwork_cache_key(url, 300);
+                let bucket = effective_artwork_bucket(url, 300);
+                let hash = artwork_cache_key_u64(url, bucket);
                 let _ = self.event_tx.try_send(BackendEvent::ArtworkReady {
-                    cache_key: key,
-                    path: existing.clone(),
+                    hash,
+                    size: bucket,
+                    path: Arc::clone(&existing),
                 });
                 mpris_art_path = Some(existing);
             } else {
                 artwork.request_download_with_hook(
-                    url.clone(),
+                    url,
                     300,
                     self.event_tx.clone(),
                     Some((play_id, self.mpris_art_tx.clone())),
                 );
             }
             if artwork.lookup_existing(url, 128).is_none() {
-                artwork.request_download(url.clone(), 128, self.event_tx.clone());
+                artwork.request_download(url, 128, self.event_tx.clone());
             }
         }
 
@@ -540,28 +883,31 @@ impl BackendState {
             self.saved_volume = snap.volume.clamp(0.0, 1.0);
         }
         let shuf_on = snap.shuffle.is_on();
-        if self.saved_shuffle != Some(shuf_on) {
-            self.saved_shuffle = Some(shuf_on);
-            if let Some(c) = &self.cache {
-                c.set_meta_async(
+        let rep_changed = self.saved_repeat != Some(snap.repeat);
+        let shuf_changed = self.saved_shuffle != Some(shuf_on);
+        if shuf_changed || rep_changed {
+            let mut pairs = Vec::with_capacity(2);
+            if shuf_changed {
+                self.saved_shuffle = Some(shuf_on);
+                pairs.push((
                     keys::META_SHUFFLE,
                     if shuf_on { "songs" } else { "off" }.to_string(),
-                );
+                ));
             }
-        }
-        if self.saved_repeat != Some(snap.repeat) {
-            self.saved_repeat = Some(snap.repeat);
-            if let Some(c) = &self.cache {
+            if rep_changed {
+                self.saved_repeat = Some(snap.repeat);
                 let rep_str = match snap.repeat {
                     RepeatMode::One => "one",
                     RepeatMode::All => "all",
                     RepeatMode::None => "none",
                 };
-                c.set_meta_async(keys::META_REPEAT, rep_str.to_string());
+                pairs.push((keys::META_REPEAT, rep_str.to_string()));
+            }
+            if let Some(c) = &self.cache {
+                c.set_meta_batch_async(pairs);
             }
         }
 
-        self.snapshot = snap.clone();
         if let Some(mpris) = &mut self.mpris {
             mpris.update(&snap, mpris_art_path.as_deref()).await;
         }
@@ -570,52 +916,77 @@ impl BackendState {
             .send(BackendEvent::PlaybackUpdated(snap.clone()))
             .await;
 
-        if now_track_id != self.last_lyrics_track_id {
-            self.last_lyrics_track_id = now_track_id.clone();
+        if track_changed {
+            self.last_lyrics_track_id = now_track_id;
             if let Some(track) = &snap.now_playing {
-                let track_key = track.effective_play_id().to_string();
+                let track_key = SharedString::from(track.effective_play_id());
                 if let Some(cached) = self.lyrics_cache.get(&track_key).cloned() {
                     let _ = self.event_tx.send(BackendEvent::LyricsLoaded(cached)).await;
-                } else if let Some(db_cached) =
-                    self.cache.as_ref().and_then(|c| c.load_lyrics(&track_key))
-                {
-                    self.insert_lyrics_cache(track_key, db_cached.clone());
-                    let _ = self.event_tx.send(BackendEvent::LyricsLoaded(db_cached)).await;
-                } else if self.is_authorized {
-                    let catalog_id = track.effective_catalog_id().map(str::to_string);
-                    let library_id = if track.is_library && !track.id.is_empty() {
-                        Some(track.id.clone())
-                    } else {
-                        None
-                    };
-                    if catalog_id.is_some() || library_id.is_some() {
-                        let _ = self.cmd_tx.send(BackendCommand::FetchLyrics {
-                            track_id: track_key,
-                            catalog_id,
-                            library_id,
-                        });
-                    } else {
-                        let _ = self
-                            .event_tx
-                            .send(BackendEvent::LyricsLoaded(TrackLyrics {
-                                track_id: track_key,
-                                lines: Vec::new(),
-                                is_synced: false,
-                            }))
-                            .await;
-                    }
-                } else {
+                } else if self.empty_lyrics.contains(&track_key) {
                     let _ = self
                         .event_tx
-                        .send(BackendEvent::LyricsLoaded(TrackLyrics {
+                        .send(BackendEvent::LyricsLoaded(Arc::new(TrackLyrics {
                             track_id: track_key,
                             lines: Vec::new(),
                             is_synced: false,
-                        }))
+                        })))
                         .await;
+                } else {
+                    let db_cached = if let Some(c) = self.cache.clone() {
+                        let key = track_key.clone();
+                        tokio::task::spawn_blocking(move || c.load_lyrics(&key))
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    if let Some(db_lyrics) = db_cached {
+                        let arc_lyrics = Arc::new(db_lyrics);
+                        self.insert_lyrics_cache(track_key, Arc::clone(&arc_lyrics));
+                        let _ = self
+                            .event_tx
+                            .send(BackendEvent::LyricsLoaded(arc_lyrics))
+                            .await;
+                    } else if self.is_authorized {
+                        let catalog_id = track.effective_catalog_id().map(str::to_string);
+                        let library_id = if track.is_library && !track.id.is_empty() {
+                            Some(track.id.to_string())
+                        } else {
+                            None
+                        };
+                        if catalog_id.is_some() || library_id.is_some() {
+                            let _ = self.cmd_tx.send(BackendCommand::FetchLyrics {
+                                track_id: track_key.to_string(),
+                                catalog_id,
+                                library_id,
+                            });
+                        } else {
+                            self.record_empty_lyrics(track_key.clone());
+                            let _ = self
+                                .event_tx
+                                .send(BackendEvent::LyricsLoaded(Arc::new(TrackLyrics {
+                                    track_id: track_key,
+                                    lines: Vec::new(),
+                                    is_synced: false,
+                                })))
+                                .await;
+                        }
+                    } else {
+                        let _ = self
+                            .event_tx
+                            .send(BackendEvent::LyricsLoaded(Arc::new(TrackLyrics {
+                                track_id: track_key,
+                                lines: Vec::new(),
+                                is_synced: false,
+                            })))
+                            .await;
+                    }
                 }
             }
         }
+
+        self.snapshot = snap;
     }
 
     async fn handle_time(&mut self, current_time_secs: f64, duration_secs: f64, seeked: bool) {
@@ -656,10 +1027,11 @@ impl BackendState {
         if let Some((vol, _)) = self.pending_vol_save.take()
             && let Some(c) = &self.cache
         {
-            c.set_meta_async(keys::META_VOLUME, format!("{vol:.3}"));
+            let mut pairs = vec![(keys::META_VOLUME, format!("{vol:.3}"))];
             if vol > 0.01 {
-                c.set_meta_async(keys::META_UNMUTED_VOLUME, format!("{vol:.3}"));
+                pairs.push((keys::META_UNMUTED_VOLUME, format!("{vol:.3}")));
             }
+            c.set_meta_batch_async(pairs);
         }
     }
 }
@@ -669,6 +1041,43 @@ async fn wait_optional_deadline(deadline: Option<Instant>) {
         Some(dl) => tokio::time::sleep_until(dl).await,
         None => std::future::pending::<()>().await,
     }
+}
+
+async fn emit_startup_bundle(
+    bundle: StartupCacheData,
+    event_tx: &async_channel::Sender<BackendEvent>,
+) -> Option<u64> {
+    let songs_age = bundle.library_songs_age_secs;
+    if let Some(songs) = bundle.library_songs {
+        let _ = event_tx.send(BackendEvent::LibrarySongsLoaded(songs)).await;
+    }
+    if let Some(albums) = bundle.library_albums {
+        let _ = event_tx
+            .send(BackendEvent::LibraryAlbumsLoaded(albums))
+            .await;
+    }
+    if let Some(artists) = bundle.library_artists {
+        let _ = event_tx
+            .send(BackendEvent::LibraryArtistsLoaded(artists))
+            .await;
+    }
+    if let Some(playlists) = bundle.library_playlists {
+        let _ = event_tx
+            .send(BackendEvent::LibraryPlaylistsLoaded(playlists))
+            .await;
+    }
+    if let Some(home) = bundle.home {
+        let _ = event_tx.send(BackendEvent::HomeLoaded(home)).await;
+    }
+    if let Some(new_releases) = bundle.new_releases {
+        let _ = event_tx
+            .send(BackendEvent::NewReleasesLoaded(new_releases))
+            .await;
+    }
+    if let Some(charts) = bundle.charts {
+        let _ = event_tx.send(BackendEvent::ChartsLoaded(charts)).await;
+    }
+    songs_age
 }
 
 async fn run_backend_loop(
@@ -693,45 +1102,80 @@ async fn run_backend_loop(
         }
     };
     if let Some(art) = &artwork {
-        art.prune_default_async();
+        art.warm_index_async();
+        let art_prune = art.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            art_prune.prune_default_async();
+        });
     }
 
-    // 1. Emit cached SQLite data & user preferences immediately before Chromium boots.
-    let mut prefs = Default::default();
-    if let Some(c) = &cache {
-        prefs = c.load_preferences();
-        let _ = event_tx
-            .send(BackendEvent::PreferencesLoaded(prefs.clone()))
-            .await;
+    // Fast 1-query load of preferences + cached dev token + auth session so Chromium can launch immediately.
+    let cache_for_prefs = cache.clone();
+    let (prefs, dev_token, saved_auth) = tokio::task::spawn_blocking(move || {
+        let (prefs, dev_token) = cache_for_prefs
+            .as_ref()
+            .map(|c| c.load_preferences_and_token())
+            .unwrap_or_default();
+        let auth = match load_auth_session() {
+            Ok(a) => a,
+            Err(err) => {
+                warn!("failed to load saved AuthSession: {err:#}");
+                None
+            }
+        };
+        (prefs, dev_token, auth)
+    })
+    .await
+    .unwrap_or_default();
 
-        if let Some(songs) = c.load_json_or_purge::<Vec<Track>>(keys::LIBRARY_SONGS) {
-            let _ = event_tx.send(BackendEvent::LibrarySongsLoaded(songs)).await;
-        }
-        if let Some(albums) = c.load_json_or_purge::<Vec<Album>>(keys::LIBRARY_ALBUMS) {
-            let _ = event_tx.send(BackendEvent::LibraryAlbumsLoaded(albums)).await;
-        }
-        if let Some(artists) = c.load_json_or_purge::<Vec<Artist>>(keys::LIBRARY_ARTISTS) {
-            let _ = event_tx.send(BackendEvent::LibraryArtistsLoaded(artists)).await;
-        }
-        if let Some(playlists) = c.load_json_or_purge::<Vec<Playlist>>(keys::LIBRARY_PLAYLISTS) {
-            let _ = event_tx.send(BackendEvent::LibraryPlaylistsLoaded(playlists)).await;
-        }
-        if let Some(home) = c.load_json_or_purge::<HomeFeed>(keys::HOME_FEED) {
-            let _ = event_tx.send(BackendEvent::HomeLoaded(home)).await;
-        }
-        if let Some(new_releases) =
-            c.load_json_or_purge::<NewReleasesFeed>(keys::NEW_RELEASES_FEED)
+    let _ = event_tx
+        .send(BackendEvent::PreferencesLoaded(prefs.clone()))
+        .await;
+
+    let profile_dir = app_data_dir().join("chromium-profile");
+    let pref_sf = saved_auth
+        .as_ref()
+        .map(|a| a.storefront_id.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| prefs.storefront_id.clone().filter(|s| !s.is_empty()));
+    let http_client = artwork.as_ref().and_then(|a| a.http_client().ok()).cloned();
+
+    // Concurrently: (1) load & emit SQLite blobs, (2) launch Chromium + minimal shell, (3) start MPRIS.
+    let cache_for_bundle = cache.clone();
+    let event_tx_bundle = event_tx.clone();
+    let include_user_lib = prefs.was_authorized || saved_auth.is_some();
+    let bundle_fut = async move {
+        if let Some(c) = cache_for_bundle
+            && let Ok(bundle) =
+                tokio::task::spawn_blocking(move || c.load_startup_bundle(include_user_lib)).await
         {
-            let _ = event_tx
-                .send(BackendEvent::NewReleasesLoaded(new_releases))
-                .await;
+            return emit_startup_bundle(bundle, &event_tx_bundle).await;
         }
-        if let Some(charts) = c.load_json_or_purge::<ChartsFeed>(keys::CHARTS_FEED) {
-            let _ = event_tx.send(BackendEvent::ChartsLoaded(charts)).await;
-        }
-    }
+        None
+    };
 
-    let mpris = match MprisService::start(cmd_tx.clone()).await {
+    let saved_auth_boot = saved_auth;
+    let dev_token_boot = dev_token.clone();
+    let cache_boot = cache.clone();
+    let engine_fut = HeadlessEngine::start(
+        &profile_dir,
+        saved_auth_boot.as_ref(),
+        pref_sf.as_deref(),
+        dev_token_boot.as_deref(),
+        http_client.as_ref(),
+        cache_boot.as_ref(),
+    );
+    let mpris_fut = MprisService::start(cmd_tx.clone());
+
+    let _ = event_tx
+        .send(BackendEvent::EngineStatus(EngineStatus::Starting))
+        .await;
+
+    let (library_songs_age, engine_res, mpris_res) =
+        tokio::join!(bundle_fut, engine_fut, mpris_fut);
+
+    let mpris = match mpris_res {
         Ok(svc) => Some(svc),
         Err(err) => {
             warn!("MPRIS2 disabled: {err:#}");
@@ -739,7 +1183,7 @@ async fn run_backend_loop(
         }
     };
 
-    let (mpris_art_tx, mut mpris_art_rx) = mpsc::unbounded_channel::<(String, PathBuf)>();
+    let (mpris_art_tx, mut mpris_art_rx) = mpsc::unbounded_channel::<(SharedString, Arc<Path>)>();
     let (lyrics_done_tx, mut lyrics_done_rx) = mpsc::unbounded_channel::<TrackLyrics>();
 
     let mut state = BackendState {
@@ -752,28 +1196,70 @@ async fn run_backend_loop(
         mpris,
         snapshot: PlaybackSnapshot::default(),
         is_authorized: false,
-        storefront_id: prefs
-            .storefront_id
-            .clone()
-            .unwrap_or_else(|| "us".to_string()),
+        storefront_id: prefs.storefront_id.unwrap_or_else(|| "us".to_string()),
         preview_only: false,
+        dev_token,
         saved_volume: prefs.volume.unwrap_or(0.75),
         saved_shuffle: prefs.shuffle,
         saved_repeat: prefs.repeat,
         pending_vol_save: None,
         syncing_library: Arc::new(AtomicBool::new(false)),
         lyrics_cache: HashMap::new(),
+        lyrics_order: VecDeque::new(),
+        empty_lyrics: HashSet::new(),
+        empty_lyrics_order: VecDeque::new(),
         last_lyrics_track_id: None,
     };
 
-    let profile_dir = app_data_dir().join("chromium-profile");
-    let mut engine = boot_headless(&profile_dir, &mut state).await;
+    let skip_initial_lib_refresh =
+        library_songs_age.is_some_and(|age| age < LIB_REFRESH_SKIP_AGE_SECS);
+    let mut engine = finalize_booted_engine(engine_res, &mut state, skip_initial_lib_refresh).await;
     let mut engine_booted_at = engine.as_ref().map(|_| Instant::now());
     let mut reconnect_attempts: u32 = 0;
     let mut reconnect_at: Option<Instant> = None;
     let mut shutdown_ack: Option<async_channel::Sender<()>> = None;
+    let mut queued_cmd: Option<BackendCommand> = None;
 
     loop {
+        if let Some(cmd) = queued_cmd.take() {
+            match cmd {
+                BackendCommand::Shutdown(ack) => {
+                    shutdown_ack = ack;
+                    if let Some(old) = engine.take() {
+                        old.shutdown().await;
+                    }
+                    break;
+                }
+                BackendCommand::RestartEngine => {
+                    reconnect_attempts = 0;
+                    reconnect_at = None;
+                    if let Some(old) = engine.take() {
+                        old.shutdown().await;
+                    }
+                    engine = boot_headless(&profile_dir, &mut state, false).await;
+                    engine_booted_at = engine.as_ref().map(|_| Instant::now());
+                }
+                BackendCommand::StartSignIn => {
+                    reconnect_at = None;
+                    if let Some(old) = engine.take() {
+                        old.shutdown().await;
+                    }
+                    let keep_running = run_signin_flow(&profile_dir, &mut state, &mut cmd_rx).await;
+                    if !keep_running {
+                        break;
+                    }
+                    engine = boot_headless(&profile_dir, &mut state, false).await;
+                    engine_booted_at = engine.as_ref().map(|_| Instant::now());
+                }
+                BackendCommand::CancelSignIn => {}
+                other => {
+                    let cdp = engine.as_ref().map(|e| Arc::clone(&e.cdp));
+                    dispatch_command(other, cdp, &mut state, &mut cmd_rx, &mut queued_cmd).await;
+                }
+            }
+            continue;
+        }
+
         let vol_deadline = state.pending_vol_save.map(|(_, dl)| dl);
         if let Some(eng) = &mut engine {
             tokio::select! {
@@ -786,13 +1272,17 @@ async fn run_backend_loop(
                     }
                 }
                 Some(lyrics) = lyrics_done_rx.recv() => {
-                    if !lyrics.lines.is_empty() {
+                    if lyrics.lines.is_empty() {
+                        state.record_empty_lyrics(lyrics.track_id.clone());
+                        let _ = state.event_tx.send(BackendEvent::LyricsLoaded(Arc::new(lyrics))).await;
+                    } else {
+                        let arc_lyrics = Arc::new(lyrics);
                         if let Some(c) = &state.cache {
-                            c.save_lyrics_async(lyrics.track_id.clone(), lyrics.clone());
+                            c.save_lyrics_async(arc_lyrics.track_id.clone(), Arc::clone(&arc_lyrics));
                         }
-                        state.insert_lyrics_cache(lyrics.track_id.clone(), lyrics.clone());
+                        state.insert_lyrics_cache(arc_lyrics.track_id.clone(), Arc::clone(&arc_lyrics));
+                        let _ = state.event_tx.send(BackendEvent::LyricsLoaded(arc_lyrics)).await;
                     }
-                    let _ = state.event_tx.send(BackendEvent::LyricsLoaded(lyrics)).await;
                 }
                 maybe_bridge = eng.bridge_rx.recv() => {
                     match maybe_bridge {
@@ -831,41 +1321,7 @@ async fn run_backend_loop(
                     let Some(cmd) = maybe_cmd else {
                         break;
                     };
-                    match cmd {
-                        BackendCommand::Shutdown(ack) => {
-                            shutdown_ack = ack;
-                            if let Some(old) = engine.take() {
-                                old.shutdown().await;
-                            }
-                            break;
-                        }
-                        BackendCommand::RestartEngine => {
-                            reconnect_attempts = 0;
-                            reconnect_at = None;
-                            if let Some(old) = engine.take() {
-                                old.shutdown().await;
-                            }
-                            engine = boot_headless(&profile_dir, &mut state).await;
-                            engine_booted_at = engine.as_ref().map(|_| Instant::now());
-                        }
-                        BackendCommand::StartSignIn => {
-                            reconnect_at = None;
-                            if let Some(old) = engine.take() {
-                                old.shutdown().await;
-                            }
-                            let keep_running = run_signin_flow(&profile_dir, &mut state, &mut cmd_rx).await;
-                            if !keep_running {
-                                break;
-                            }
-                            engine = boot_headless(&profile_dir, &mut state).await;
-                            engine_booted_at = engine.as_ref().map(|_| Instant::now());
-                        }
-                        BackendCommand::CancelSignIn => {}
-                        other => {
-                            let cdp = eng.cdp.clone();
-                            dispatch_command(other, Some(cdp), &mut state).await;
-                        }
-                    }
+                    queued_cmd = Some(cmd);
                 }
             }
         } else {
@@ -875,7 +1331,7 @@ async fn run_backend_loop(
                 }
                 _ = wait_optional_deadline(reconnect_at) => {
                     reconnect_at = None;
-                    engine = boot_headless(&profile_dir, &mut state).await;
+                    engine = boot_headless(&profile_dir, &mut state, false).await;
                     if engine.is_some() {
                         engine_booted_at = Some(Instant::now());
                     } else {
@@ -890,42 +1346,23 @@ async fn run_backend_loop(
                     }
                 }
                 Some(lyrics) = lyrics_done_rx.recv() => {
-                    if !lyrics.lines.is_empty() {
+                    if lyrics.lines.is_empty() {
+                        state.record_empty_lyrics(lyrics.track_id.clone());
+                        let _ = state.event_tx.send(BackendEvent::LyricsLoaded(Arc::new(lyrics))).await;
+                    } else {
+                        let arc_lyrics = Arc::new(lyrics);
                         if let Some(c) = &state.cache {
-                            c.save_lyrics_async(lyrics.track_id.clone(), lyrics.clone());
+                            c.save_lyrics_async(arc_lyrics.track_id.clone(), Arc::clone(&arc_lyrics));
                         }
-                        state.insert_lyrics_cache(lyrics.track_id.clone(), lyrics.clone());
+                        state.insert_lyrics_cache(arc_lyrics.track_id.clone(), Arc::clone(&arc_lyrics));
+                        let _ = state.event_tx.send(BackendEvent::LyricsLoaded(arc_lyrics)).await;
                     }
-                    let _ = state.event_tx.send(BackendEvent::LyricsLoaded(lyrics)).await;
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
                         break;
                     };
-                    match cmd {
-                        BackendCommand::Shutdown(ack) => {
-                            shutdown_ack = ack;
-                            break;
-                        }
-                        BackendCommand::RestartEngine => {
-                            reconnect_attempts = 0;
-                            reconnect_at = None;
-                            engine = boot_headless(&profile_dir, &mut state).await;
-                            engine_booted_at = engine.as_ref().map(|_| Instant::now());
-                        }
-                        BackendCommand::StartSignIn => {
-                            reconnect_at = None;
-                            let keep_running = run_signin_flow(&profile_dir, &mut state, &mut cmd_rx).await;
-                            if !keep_running {
-                                break;
-                            }
-                            engine = boot_headless(&profile_dir, &mut state).await;
-                            engine_booted_at = engine.as_ref().map(|_| Instant::now());
-                        }
-                        other => {
-                            dispatch_command(other, None, &mut state).await;
-                        }
-                    }
+                    queued_cmd = Some(cmd);
                 }
             }
         }
@@ -935,63 +1372,82 @@ async fn run_backend_loop(
     if let Some(old) = engine.take() {
         old.shutdown().await;
     }
+    if let Some(c) = state.cache.take() {
+        let _ = tokio::task::spawn_blocking(move || c.flush_and_checkpoint()).await;
+    }
     if let Some(ack) = shutdown_ack {
         let _ = ack.send(()).await;
     }
     info!("backend loop shut down cleanly");
 }
 
-async fn boot_headless(profile_dir: &Path, state: &mut BackendState) -> Option<HeadlessEngine> {
+async fn boot_headless(
+    profile_dir: &Path,
+    state: &mut BackendState,
+    skip_refresh_if_fresh: bool,
+) -> Option<HeadlessEngine> {
     let _ = state
         .event_tx
         .send(BackendEvent::EngineStatus(EngineStatus::Starting))
         .await;
 
-    let saved_auth = match load_auth_session() {
-        Ok(auth) => auth,
-        Err(err) => {
-            warn!("failed to load saved AuthSession: {err:#}");
-            None
-        }
-    };
-    let pref_sf = if state.storefront_id.is_empty() {
-        None
-    } else {
-        Some(state.storefront_id.as_str())
-    };
+    let saved_auth = tokio::task::spawn_blocking(load_auth_session)
+        .await
+        .ok()
+        .and_then(|res| match res {
+            Ok(a) => a,
+            Err(err) => {
+                warn!("failed to load saved AuthSession: {err:#}");
+                None
+            }
+        });
+    let pref_sf = saved_auth
+        .as_ref()
+        .map(|a| a.storefront_id.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (!state.storefront_id.is_empty()).then_some(state.storefront_id.as_str())
+        });
+    let http_client = state.artwork.as_ref().and_then(|a| a.http_client().ok());
 
-    match HeadlessEngine::start(profile_dir, saved_auth.as_ref(), pref_sf).await {
+    let engine_res = HeadlessEngine::start(
+        profile_dir,
+        saved_auth.as_ref(),
+        pref_sf,
+        state.dev_token.as_deref(),
+        http_client,
+        state.cache.as_ref(),
+    )
+    .await;
+
+    finalize_booted_engine(engine_res, state, skip_refresh_if_fresh).await
+}
+
+async fn finalize_booted_engine(
+    engine_res: Result<HeadlessEngine>,
+    state: &mut BackendState,
+    skip_refresh: bool,
+) -> Option<HeadlessEngine> {
+    match engine_res {
         Ok(eng) => {
-            let _ = eng
-                .cdp
-                .eval_void(&format!("window.__gpuiAm.setVolume({})", state.saved_volume))
-                .await;
-            if let Some(shuf) = state.saved_shuffle {
-                let _ = eng
-                    .cdp
-                    .eval_void(&format!("window.__gpuiAm.setShuffle({shuf})"))
-                    .await;
-            }
-            if let Some(rep) = state.saved_repeat {
-                let s = serde_json::to_string(&rep).unwrap_or_else(|_| "\"none\"".into());
-                let _ = eng
-                    .cdp
-                    .eval_void(&format!("window.__gpuiAm.setRepeat({s})"))
-                    .await;
-            }
-
-            if let Ok(val) = eng.cdp.eval_json("window.__gpuiAm.ensureBound()").await
-                && let Ok(info) = serde_json::from_value::<BridgeAuthInfo>(val)
-            {
+            let init_opts = json!({
+                "volume": state.saved_volume,
+                "shuffle": state.saved_shuffle,
+                "repeat": state.saved_repeat,
+            });
+            let expr = format!("window.__gpuiAm.initSession({init_opts})");
+            if let Ok(info) = eng.cdp.eval_as::<BridgeAuthInfo>(&expr).await {
                 state.is_authorized = info.is_authorized;
                 state.storefront_id = info.storefront_id.clone();
                 state.preview_only = info.preview_only;
                 if let Some(c) = &state.cache {
-                    c.set_meta_async(keys::META_STOREFRONT, info.storefront_id.clone());
-                    c.set_meta_async(
-                        keys::META_WAS_AUTHORIZED,
-                        if info.is_authorized { "true" } else { "false" }.to_string(),
-                    );
+                    c.set_meta_batch_async(vec![
+                        (keys::META_STOREFRONT, info.storefront_id.clone()),
+                        (
+                            keys::META_WAS_AUTHORIZED,
+                            if info.is_authorized { "true" } else { "false" }.to_string(),
+                        ),
+                    ]);
                 }
                 let _ = state
                     .event_tx
@@ -1011,14 +1467,17 @@ async fn boot_headless(profile_dir: &Path, state: &mut BackendState) -> Option<H
                 .send(BackendEvent::EngineStatus(EngineStatus::Ready))
                 .await;
 
-            // Fetch live Charts and (if signed in) Home + New Releases + Library asynchronously.
             let _ = state.cmd_tx.send(BackendCommand::FetchCharts);
             if state.is_authorized {
                 let _ = state.cmd_tx.send(BackendCommand::FetchHome);
                 let _ = state
                     .cmd_tx
                     .send(BackendCommand::FetchNewReleases { force: false });
-                let _ = state.cmd_tx.send(BackendCommand::RefreshLibrary);
+                if !skip_refresh {
+                    let _ = state.cmd_tx.send(BackendCommand::RefreshLibrary);
+                } else {
+                    debug!("skipping startup RefreshLibrary because cached songs are fresh");
+                }
             }
 
             Some(eng)
@@ -1049,8 +1508,8 @@ struct SignInPollState {
 }
 
 async fn poll_signin_state(cdp: &CdpClient) -> Result<(SignInPollState, Vec<SavedCookie>)> {
-    let val = cdp
-        .eval_json(
+    let poll = cdp
+        .eval_as::<Option<SignInPollState>>(
             "(() => {
                 try {
                     const mk = window.MusicKit && window.MusicKit.getInstance ? window.MusicKit.getInstance() : null;
@@ -1065,19 +1524,19 @@ async fn poll_signin_state(cdp: &CdpClient) -> Result<(SignInPollState, Vec<Save
                 }
             })()",
         )
-        .await?;
-
-    let poll = if val.is_null() {
-        SignInPollState {
+        .await?
+        .unwrap_or_else(|| SignInPollState {
             is_authorized: false,
             music_user_token: String::new(),
             storefront_id: "us".to_string(),
             has_doc_cookie: false,
-        }
+        });
+
+    let cookies = if poll.is_authorized || poll.has_doc_cookie {
+        fetch_cdp_cookies(cdp).await.unwrap_or_default()
     } else {
-        serde_json::from_value::<SignInPollState>(val)?
+        Vec::new()
     };
-    let cookies = fetch_cdp_cookies(cdp).await?;
     Ok((poll, cookies))
 }
 
@@ -1112,7 +1571,7 @@ async fn run_signin_flow(
         }
     };
 
-    let mut proc = match ChromiumProcess::spawn_signin_window(profile_dir, port) {
+    let mut proc = match ChromiumProcess::spawn_signin_window(profile_dir, port).await {
         Ok(p) => p,
         Err(err) => {
             let _ = state
@@ -1148,12 +1607,6 @@ async fn run_signin_flow(
                     && let Ok((cdp, _)) = CdpClient::connect(&ws_url).await
                 {
                     let _ = cdp.call("Runtime.enable", json!({})).await;
-                    let _ = cdp
-                        .call(
-                            "Network.enable",
-                            json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0 }),
-                        )
-                        .await;
                     cdp_opt = Some(cdp);
                 }
 
@@ -1188,7 +1641,6 @@ async fn run_signin_flow(
                         !js_mut.is_empty()
                     );
 
-                    // Wait briefly for Apple's Reflector to persist cookie state too.
                     let settle_deadline = Instant::now() + Duration::from_secs(3);
                     while cookie_mut.is_empty() && Instant::now() < settle_deadline {
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1223,15 +1675,17 @@ async fn run_signin_flow(
                         let persist_exp = persist_expiry_secs();
                         let _ = cdp
                             .call(
-                                "Network.setCookie",
+                                "Storage.setCookies",
                                 json!({
-                                    "name": "media-user-token",
-                                    "value": final_token,
-                                    "domain": ".music.apple.com",
-                                    "path": "/",
-                                    "secure": true,
-                                    "httpOnly": false,
-                                    "expires": persist_exp,
+                                    "cookies": [{
+                                        "name": "media-user-token",
+                                        "value": final_token,
+                                        "domain": ".music.apple.com",
+                                        "path": "/",
+                                        "secure": true,
+                                        "httpOnly": false,
+                                        "expires": persist_exp,
+                                    }]
                                 }),
                             )
                             .await;
@@ -1243,10 +1697,10 @@ async fn run_signin_flow(
                             storefront_id: final_storefront,
                             cookies,
                         };
-                        if let Err(err) = save_auth_session(&session) {
-                            warn!("failed to persist AuthSession: {err:#}");
-                        } else {
-                            info!("saved Apple Music AuthSession to disk");
+                        match tokio::task::spawn_blocking(move || save_auth_session(&session)).await {
+                            Ok(Ok(())) => info!("saved Apple Music AuthSession to disk"),
+                            Ok(Err(err)) => warn!("failed to persist AuthSession: {err:#}"),
+                            Err(err) => warn!("save_auth_session join error: {err}"),
                         }
                     }
 
@@ -1336,11 +1790,11 @@ async fn handle_bridge_message(raw: &str, state: &mut BackendState) {
                     .cmd_tx
                     .send(BackendCommand::FetchNewReleases { force: false });
                 let _ = state.cmd_tx.send(BackendCommand::RefreshLibrary);
-                if let Some(track) = state.snapshot.now_playing.clone() {
+                if let Some(track) = &state.snapshot.now_playing {
                     let track_key = track.effective_play_id().to_string();
                     let catalog_id = track.effective_catalog_id().map(str::to_string);
                     let library_id = if track.is_library && !track.id.is_empty() {
-                        Some(track.id)
+                        Some(track.id.to_string())
                     } else {
                         None
                     };
@@ -1374,6 +1828,8 @@ async fn dispatch_command(
     cmd: BackendCommand,
     cdp_opt: Option<Arc<CdpClient>>,
     state: &mut BackendState,
+    cmd_rx: &mut UnboundedReceiver<BackendCommand>,
+    queued_cmd: &mut Option<BackendCommand>,
 ) {
     match cmd {
         BackendCommand::RaiseWindow => {
@@ -1390,35 +1846,49 @@ async fn dispatch_command(
             right_panel,
         } => {
             if let Some(c) = &state.cache {
-                c.set_meta_async(keys::META_LAST_ROUTE, last_route);
-                c.set_meta_async(keys::META_RIGHT_PANEL, right_panel);
+                c.set_meta_batch_async(vec![
+                    (keys::META_LAST_ROUTE, last_route),
+                    (keys::META_RIGHT_PANEL, right_panel),
+                ]);
             }
         }
         BackendCommand::RequestArtwork { url, size } => {
+            let bucket = effective_artwork_bucket(&url, size);
+            let hash = artwork_cache_key_u64(&url, bucket);
             let Some(artwork) = &state.artwork else {
-                let _ = state.event_tx.try_send(BackendEvent::ArtworkFailed {
-                    cache_key: artwork_cache_key(&url, size),
-                });
+                let _ = state
+                    .event_tx
+                    .try_send(BackendEvent::ArtworkFailed { hash, size: bucket });
                 return;
             };
             if let Some(path) = artwork.lookup_existing(&url, size) {
-                let key = format!("{:016x}_{size}", artwork_cache_key_u64(&url, size));
                 let _ = state.event_tx.try_send(BackendEvent::ArtworkReady {
-                    cache_key: key,
+                    hash,
+                    size: bucket,
                     path,
                 });
             } else {
-                artwork.request_download(url, size, state.event_tx.clone());
+                artwork.request_download(&url, size, state.event_tx.clone());
             }
         }
-        BackendCommand::SetVolume(vol) => {
+        BackendCommand::SetVolume(mut vol) => {
+            // Coalesce burst volume drag messages without losing any following command.
+            while let Ok(next) = cmd_rx.try_recv() {
+                match next {
+                    BackendCommand::SetVolume(v) => vol = v,
+                    other => {
+                        *queued_cmd = Some(other);
+                        break;
+                    }
+                }
+            }
             let Some(cdp) = cdp_opt else {
                 return;
             };
             let clamped = vol.clamp(0.0, 1.0);
             state.handle_volume(clamped).await;
             let expr = format!("window.__gpuiAm.setVolume({clamped})");
-            if let Err(err) = cdp.eval_json(&expr).await {
+            if let Err(err) = cdp.eval_void(&expr).await {
                 warn!("setVolume failed: {err:#}");
             }
         }
@@ -1511,23 +1981,15 @@ async fn dispatch_command(
                 _ => unreachable!(),
             };
 
-            match cdp.eval_json(&expr).await {
-                Ok(val) if !val.is_null() => {
-                    if let Ok(snap) = serde_json::from_value::<PlaybackSnapshot>(val) {
-                        state.handle_snapshot(snap).await;
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!("playback command failed: {err:#}");
-                    let _ = state
-                        .event_tx
-                        .send(BackendEvent::Notification {
-                            message: format!("Playback command failed: {err}"),
-                            is_error: true,
-                        })
-                        .await;
-                }
+            if let Err(err) = cdp.eval_void(&expr).await {
+                warn!("playback command failed: {err:#}");
+                let _ = state
+                    .event_tx
+                    .send(BackendEvent::Notification {
+                        message: format!("Playback command failed: {err}"),
+                        is_error: true,
+                    })
+                    .await;
             }
         }
         BackendCommand::Search(term) => {
@@ -1544,20 +2006,12 @@ async fn dispatch_command(
             tokio::spawn(async move {
                 let term_json = serde_json::to_string(&term).unwrap_or_else(|_| "\"\"".into());
                 let expr = format!("window.__gpuiAm.search({term_json})");
-                match cdp.eval_json(&expr).await {
-                    Ok(val) => match serde_json::from_value::<SearchResults>(val) {
-                        Ok(res) => {
-                            let _ = event_tx.send(BackendEvent::SearchCompleted(res)).await;
-                        }
-                        Err(err) => {
-                            warn!("decode SearchResults failed: {err}");
-                            let _ = event_tx
-                                .send(BackendEvent::SearchFailed(format!(
-                                    "Invalid search response: {err}"
-                                )))
-                                .await;
-                        }
-                    },
+                match cdp.eval_as::<SearchResults>(&expr).await {
+                    Ok(res) => {
+                        let _ = event_tx
+                            .send(BackendEvent::SearchCompleted(Arc::new(res)))
+                            .await;
+                    }
                     Err(err) => {
                         let msg = format!("Search failed: {err}");
                         let _ = event_tx.send(BackendEvent::SearchFailed(msg.clone())).await;
@@ -1576,18 +2030,16 @@ async fn dispatch_command(
             let event_tx = state.event_tx.clone();
             let cache = state.cache.clone();
             tokio::spawn(async move {
-                match cdp.eval_json("window.__gpuiAm.fetchCharts()").await {
-                    Ok(val) => match serde_json::from_value::<ChartsFeed>(val) {
-                        Ok(feed) => {
-                            let _ = event_tx
-                                .send(BackendEvent::ChartsLoaded(feed.clone()))
-                                .await;
-                            if let Some(c) = cache {
-                                c.save_json_async(keys::CHARTS_FEED, Arc::new(feed));
-                            }
+                match cdp.eval_as::<ChartsFeed>("window.__gpuiAm.fetchCharts()").await {
+                    Ok(feed) => {
+                        let arc = Arc::new(feed);
+                        let _ = event_tx
+                            .send(BackendEvent::ChartsLoaded(Arc::clone(&arc)))
+                            .await;
+                        if let Some(c) = cache {
+                            c.save_json_async(keys::CHARTS_FEED, arc);
                         }
-                        Err(err) => warn!("decode ChartsFeed failed: {err}"),
-                    },
+                    }
                     Err(err) => warn!("fetchCharts failed: {err:#}"),
                 }
             });
@@ -1597,18 +2049,16 @@ async fn dispatch_command(
             let event_tx = state.event_tx.clone();
             let cache = state.cache.clone();
             tokio::spawn(async move {
-                match cdp.eval_json("window.__gpuiAm.fetchHome()").await {
-                    Ok(val) => match serde_json::from_value::<HomeFeed>(val) {
-                        Ok(feed) => {
-                            let _ = event_tx
-                                .send(BackendEvent::HomeLoaded(feed.clone()))
-                                .await;
-                            if let Some(c) = cache {
-                                c.save_json_async(keys::HOME_FEED, Arc::new(feed));
-                            }
+                match cdp.eval_as::<HomeFeed>("window.__gpuiAm.fetchHome()").await {
+                    Ok(feed) => {
+                        let arc = Arc::new(feed);
+                        let _ = event_tx
+                            .send(BackendEvent::HomeLoaded(Arc::clone(&arc)))
+                            .await;
+                        if let Some(c) = cache {
+                            c.save_json_async(keys::HOME_FEED, arc);
                         }
-                        Err(err) => warn!("decode HomeFeed failed: {err}"),
-                    },
+                    }
                     Err(err) => warn!("fetchHome failed: {err:#}"),
                 }
             });
@@ -1619,18 +2069,16 @@ async fn dispatch_command(
             let cache = state.cache.clone();
             tokio::spawn(async move {
                 let expr = format!("window.__gpuiAm.fetchNewReleases({force})");
-                match cdp.eval_json(&expr).await {
-                    Ok(val) => match serde_json::from_value::<NewReleasesFeed>(val) {
-                        Ok(feed) => {
-                            let _ = event_tx
-                                .send(BackendEvent::NewReleasesLoaded(feed.clone()))
-                                .await;
-                            if let Some(c) = cache {
-                                c.save_json_async(keys::NEW_RELEASES_FEED, Arc::new(feed));
-                            }
+                match cdp.eval_as::<NewReleasesFeed>(&expr).await {
+                    Ok(feed) => {
+                        let arc = Arc::new(feed);
+                        let _ = event_tx
+                            .send(BackendEvent::NewReleasesLoaded(Arc::clone(&arc)))
+                            .await;
+                        if let Some(c) = cache {
+                            c.save_json_async(keys::NEW_RELEASES_FEED, arc);
                         }
-                        Err(err) => warn!("decode NewReleasesFeed failed: {err}"),
-                    },
+                    }
                     Err(err) => warn!("fetchNewReleases failed: {err:#}"),
                 }
             });
@@ -1645,76 +2093,74 @@ async fn dispatch_command(
             let event_tx = state.event_tx.clone();
             let cache = state.cache.clone();
             tokio::spawn(async move {
-                let (pl_res, al_res, ar_res, so_res) = tokio::join!(
-                    cdp.eval_json("window.__gpuiAm.fetchLibraryPlaylists()"),
-                    cdp.eval_json("window.__gpuiAm.fetchLibraryAlbums()"),
-                    cdp.eval_json("window.__gpuiAm.fetchLibraryArtists()"),
-                    cdp.eval_json_with_timeout(
-                        "window.__gpuiAm.fetchLibrarySongs()",
-                        Duration::from_secs(90),
-                    ),
-                );
-                sync_flag.store(false, Ordering::SeqCst);
-
-                match pl_res {
-                    Ok(val) => match serde_json::from_value::<Vec<Playlist>>(val) {
-                        Ok(playlists) => {
-                            let _ = event_tx
-                                .send(BackendEvent::LibraryPlaylistsLoaded(playlists.clone()))
-                                .await;
-                            if let Some(c) = &cache {
-                                c.save_json_async(keys::LIBRARY_PLAYLISTS, Arc::new(playlists));
-                            }
+                // Stagger sequential fetches to avoid spiking V8's 128 MiB heap limit.
+                match cdp
+                    .eval_as::<Arc<[Playlist]>>("window.__gpuiAm.fetchLibraryPlaylists()")
+                    .await
+                {
+                    Ok(playlists) => {
+                        let _ = event_tx
+                            .send(BackendEvent::LibraryPlaylistsLoaded(Arc::clone(&playlists)))
+                            .await;
+                        if let Some(c) = &cache {
+                            c.save_json_async(keys::LIBRARY_PLAYLISTS, playlists);
                         }
-                        Err(err) => warn!("decode library playlists failed: {err}"),
-                    },
+                    }
                     Err(err) => warn!("fetchLibraryPlaylists failed: {err:#}"),
                 }
 
-                match al_res {
-                    Ok(val) => match serde_json::from_value::<Vec<Album>>(val) {
-                        Ok(albums) => {
-                            let _ = event_tx
-                                .send(BackendEvent::LibraryAlbumsLoaded(albums.clone()))
-                                .await;
-                            if let Some(c) = &cache {
-                                c.save_json_async(keys::LIBRARY_ALBUMS, Arc::new(albums));
-                            }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match cdp
+                    .eval_as_with_timeout::<Arc<[Track]>>(
+                        "window.__gpuiAm.fetchLibrarySongs()",
+                        Duration::from_secs(90),
+                    )
+                    .await
+                {
+                    Ok(songs) => {
+                        let _ = event_tx
+                            .send(BackendEvent::LibrarySongsLoaded(Arc::clone(&songs)))
+                            .await;
+                        if let Some(c) = &cache {
+                            c.save_json_async(keys::LIBRARY_SONGS, songs);
                         }
-                        Err(err) => warn!("decode library albums failed: {err}"),
-                    },
+                    }
+                    Err(err) => warn!("fetchLibrarySongs failed: {err:#}"),
+                }
+
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match cdp
+                    .eval_as::<Arc<[Album]>>("window.__gpuiAm.fetchLibraryAlbums()")
+                    .await
+                {
+                    Ok(albums) => {
+                        let _ = event_tx
+                            .send(BackendEvent::LibraryAlbumsLoaded(Arc::clone(&albums)))
+                            .await;
+                        if let Some(c) = &cache {
+                            c.save_json_async(keys::LIBRARY_ALBUMS, albums);
+                        }
+                    }
                     Err(err) => warn!("fetchLibraryAlbums failed: {err:#}"),
                 }
 
-                match ar_res {
-                    Ok(val) => match serde_json::from_value::<Vec<Artist>>(val) {
-                        Ok(artists) => {
-                            let _ = event_tx
-                                .send(BackendEvent::LibraryArtistsLoaded(artists.clone()))
-                                .await;
-                            if let Some(c) = &cache {
-                                c.save_json_async(keys::LIBRARY_ARTISTS, Arc::new(artists));
-                            }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match cdp
+                    .eval_as::<Arc<[Artist]>>("window.__gpuiAm.fetchLibraryArtists()")
+                    .await
+                {
+                    Ok(artists) => {
+                        let _ = event_tx
+                            .send(BackendEvent::LibraryArtistsLoaded(Arc::clone(&artists)))
+                            .await;
+                        if let Some(c) = &cache {
+                            c.save_json_async(keys::LIBRARY_ARTISTS, artists);
                         }
-                        Err(err) => warn!("decode library artists failed: {err}"),
-                    },
+                    }
                     Err(err) => warn!("fetchLibraryArtists failed: {err:#}"),
                 }
 
-                match so_res {
-                    Ok(val) => match serde_json::from_value::<Vec<Track>>(val) {
-                        Ok(songs) => {
-                            let _ = event_tx
-                                .send(BackendEvent::LibrarySongsLoaded(songs.clone()))
-                                .await;
-                            if let Some(c) = &cache {
-                                c.save_json_async(keys::LIBRARY_SONGS, Arc::new(songs));
-                            }
-                        }
-                        Err(err) => warn!("decode library songs failed: {err}"),
-                    },
-                    Err(err) => warn!("fetchLibrarySongs failed: {err:#}"),
-                }
+                sync_flag.store(false, Ordering::SeqCst);
             });
         }
         BackendCommand::FetchAlbumDetail { id, is_library } => {
@@ -1724,18 +2170,15 @@ async fn dispatch_command(
                 let req_id = format!("album:{id}");
                 let id_s = serde_json::to_string(&id).unwrap();
                 let expr = format!("window.__gpuiAm.fetchAlbumDetail({id_s}, {is_library})");
-                match cdp.eval_json(&expr).await {
-                    Ok(val) => match serde_json::from_value::<DetailContent>(val) {
-                        Ok(detail) => {
-                            let _ = event_tx
-                                .send(BackendEvent::DetailLoaded {
-                                    request_id: req_id,
-                                    detail,
-                                })
-                                .await;
-                        }
-                        Err(err) => warn!("decode album detail failed: {err}"),
-                    },
+                match cdp.eval_as::<DetailContent>(&expr).await {
+                    Ok(detail) => {
+                        let _ = event_tx
+                            .send(BackendEvent::DetailLoaded {
+                                request_id: req_id,
+                                detail: Arc::new(detail),
+                            })
+                            .await;
+                    }
                     Err(err) => {
                         let _ = event_tx
                             .send(BackendEvent::Notification {
@@ -1754,18 +2197,15 @@ async fn dispatch_command(
                 let req_id = format!("playlist:{id}");
                 let id_s = serde_json::to_string(&id).unwrap();
                 let expr = format!("window.__gpuiAm.fetchPlaylistDetail({id_s}, {is_library})");
-                match cdp.eval_json(&expr).await {
-                    Ok(val) => match serde_json::from_value::<DetailContent>(val) {
-                        Ok(detail) => {
-                            let _ = event_tx
-                                .send(BackendEvent::DetailLoaded {
-                                    request_id: req_id,
-                                    detail,
-                                })
-                                .await;
-                        }
-                        Err(err) => warn!("decode playlist detail failed: {err}"),
-                    },
+                match cdp.eval_as::<DetailContent>(&expr).await {
+                    Ok(detail) => {
+                        let _ = event_tx
+                            .send(BackendEvent::DetailLoaded {
+                                request_id: req_id,
+                                detail: Arc::new(detail),
+                            })
+                            .await;
+                    }
                     Err(err) => {
                         let _ = event_tx
                             .send(BackendEvent::Notification {
@@ -1784,18 +2224,15 @@ async fn dispatch_command(
                 let req_id = format!("artist:{id}");
                 let id_s = serde_json::to_string(&id).unwrap();
                 let expr = format!("window.__gpuiAm.fetchArtistDetail({id_s}, {is_library})");
-                match cdp.eval_json(&expr).await {
-                    Ok(val) => match serde_json::from_value::<DetailContent>(val) {
-                        Ok(detail) => {
-                            let _ = event_tx
-                                .send(BackendEvent::DetailLoaded {
-                                    request_id: req_id,
-                                    detail,
-                                })
-                                .await;
-                        }
-                        Err(err) => warn!("decode artist detail failed: {err}"),
-                    },
+                match cdp.eval_as::<DetailContent>(&expr).await {
+                    Ok(detail) => {
+                        let _ = event_tx
+                            .send(BackendEvent::DetailLoaded {
+                                request_id: req_id,
+                                detail: Arc::new(detail),
+                            })
+                            .await;
+                    }
                     Err(err) => {
                         let _ = event_tx
                             .send(BackendEvent::Notification {
@@ -1812,26 +2249,44 @@ async fn dispatch_command(
             catalog_id,
             library_id,
         } => {
-            if let Some(cached) = state.lyrics_cache.get(&track_id).cloned() {
+            let key = SharedString::from(track_id);
+            if let Some(cached) = state.lyrics_cache.get(&key).cloned() {
                 let _ = state.event_tx.send(BackendEvent::LyricsLoaded(cached)).await;
                 return;
             }
-            if let Some(db_cached) = state.cache.as_ref().and_then(|c| c.load_lyrics(&track_id)) {
-                state.insert_lyrics_cache(track_id, db_cached.clone());
+            if state.empty_lyrics.contains(&key) {
                 let _ = state
                     .event_tx
-                    .send(BackendEvent::LyricsLoaded(db_cached))
+                    .send(BackendEvent::LyricsLoaded(Arc::new(TrackLyrics {
+                        track_id: key,
+                        lines: Vec::new(),
+                        is_synced: false,
+                    })))
                     .await;
                 return;
+            }
+            if let Some(c) = state.cache.clone() {
+                let k2 = key.clone();
+                if let Ok(Some(db_cached)) =
+                    tokio::task::spawn_blocking(move || c.load_lyrics(&k2)).await
+                {
+                    let arc_lyrics = Arc::new(db_cached);
+                    state.insert_lyrics_cache(key, Arc::clone(&arc_lyrics));
+                    let _ = state
+                        .event_tx
+                        .send(BackendEvent::LyricsLoaded(arc_lyrics))
+                        .await;
+                    return;
+                }
             }
             let Some(cdp) = cdp_opt else {
                 let _ = state
                     .event_tx
-                    .send(BackendEvent::LyricsLoaded(TrackLyrics {
-                        track_id,
+                    .send(BackendEvent::LyricsLoaded(Arc::new(TrackLyrics {
+                        track_id: key,
                         lines: Vec::new(),
                         is_synced: false,
-                    }))
+                    })))
                     .await;
                 return;
             };
@@ -1841,18 +2296,18 @@ async fn dispatch_command(
                 let cat_s = serde_json::to_string(&catalog_id).unwrap_or_else(|_| "null".into());
                 let lib_s = serde_json::to_string(&library_id).unwrap_or_else(|_| "null".into());
                 let expr = format!("window.__gpuiAm.fetchLyrics({cat_s}, {lib_s})");
-                match cdp.eval_json(&expr).await {
-                    Ok(val) => {
-                        let lyrics = if let Some(ttml) = val.as_str() {
-                            let (lines, is_synced) = parse_ttml_lyrics(ttml);
+                match cdp.eval_as::<Option<String>>(&expr).await {
+                    Ok(opt_ttml) => {
+                        let lyrics = if let Some(ttml) = opt_ttml {
+                            let (lines, is_synced) = parse_ttml_lyrics(&ttml);
                             TrackLyrics {
-                                track_id,
+                                track_id: key,
                                 lines,
                                 is_synced,
                             }
                         } else {
                             TrackLyrics {
-                                track_id,
+                                track_id: key,
                                 lines: Vec::new(),
                                 is_synced: false,
                             }
@@ -1862,11 +2317,11 @@ async fn dispatch_command(
                     Err(err) => {
                         debug!("lyrics fetch skipped/failed: {err:#}");
                         let _ = event_tx
-                            .send(BackendEvent::LyricsLoaded(TrackLyrics {
-                                track_id,
+                            .send(BackendEvent::LyricsLoaded(Arc::new(TrackLyrics {
+                                track_id: key,
                                 lines: Vec::new(),
                                 is_synced: false,
-                            }))
+                            })))
                             .await;
                     }
                 }
@@ -1880,8 +2335,8 @@ async fn dispatch_command(
                 let kind_s = serde_json::to_string(kind.as_api_key()).unwrap();
                 let id_s = serde_json::to_string(&id).unwrap();
                 let expr = format!("window.__gpuiAm.addToLibrary({kind_s}, {id_s})");
-                match cdp.eval_json(&expr).await {
-                    Ok(_) => {
+                match cdp.eval_void(&expr).await {
+                    Ok(()) => {
                         let _ = event_tx
                             .send(BackendEvent::Notification {
                                 message: "Added to your Apple Music Library".to_string(),
@@ -1906,19 +2361,29 @@ async fn dispatch_command(
             if let Some(cdp) = cdp_opt {
                 let _ = cdp.eval_void("window.__gpuiAm.stop()").await;
                 let _ = cdp.eval_void("window.__gpuiAm.signOut()").await;
-                let _ = cdp.call("Network.clearBrowserCookies", json!({})).await;
+                if cdp.call("Storage.clearCookies", json!({})).await.is_err() {
+                    let _ = cdp.call("Network.clearBrowserCookies", json!({})).await;
+                }
             }
-            if let Err(err) = clear_auth_session() {
-                warn!("failed to clear AuthSession file: {err:#}");
-            }
-            if let Some(c) = &state.cache
-                && let Err(err) = c.clear_user_library()
-            {
-                warn!("failed to clear cached user library: {err:#}");
-            }
+            let cache_clone = state.cache.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = clear_auth_session() {
+                    warn!("failed to clear AuthSession file: {err:#}");
+                }
+                if let Some(c) = cache_clone
+                    && let Err(err) = c.clear_user_library()
+                {
+                    warn!("failed to clear cached user library: {err:#}");
+                }
+            })
+            .await;
+
             state.is_authorized = false;
             state.preview_only = false;
             state.lyrics_cache.clear();
+            state.lyrics_order.clear();
+            state.empty_lyrics.clear();
+            state.empty_lyrics_order.clear();
             state.last_lyrics_track_id = None;
             let _ = state
                 .event_tx
@@ -1930,27 +2395,29 @@ async fn dispatch_command(
                 .await;
             let _ = state
                 .event_tx
-                .send(BackendEvent::LibrarySongsLoaded(Vec::new()))
+                .send(BackendEvent::LibrarySongsLoaded(Arc::from([])))
                 .await;
             let _ = state
                 .event_tx
-                .send(BackendEvent::LibraryAlbumsLoaded(Vec::new()))
+                .send(BackendEvent::LibraryAlbumsLoaded(Arc::from([])))
                 .await;
             let _ = state
                 .event_tx
-                .send(BackendEvent::LibraryArtistsLoaded(Vec::new()))
+                .send(BackendEvent::LibraryArtistsLoaded(Arc::from([])))
                 .await;
             let _ = state
                 .event_tx
-                .send(BackendEvent::LibraryPlaylistsLoaded(Vec::new()))
+                .send(BackendEvent::LibraryPlaylistsLoaded(Arc::from([])))
                 .await;
             let _ = state
                 .event_tx
-                .send(BackendEvent::HomeLoaded(HomeFeed::default()))
+                .send(BackendEvent::HomeLoaded(Arc::new(HomeFeed::default())))
                 .await;
             let _ = state
                 .event_tx
-                .send(BackendEvent::NewReleasesLoaded(NewReleasesFeed::default()))
+                .send(BackendEvent::NewReleasesLoaded(Arc::new(
+                    NewReleasesFeed::default(),
+                )))
                 .await;
             let _ = state
                 .event_tx
@@ -1977,9 +2444,10 @@ impl Drop for SmokeDirGuard {
 
 /// Live integration verification invoked via `--smoke-test`.
 pub fn run_smoke_test_blocking() -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .worker_threads(2)
+        .max_blocking_threads(4)
+        .thread_stack_size(512 * 1024)
         .build()?;
     rt.block_on(run_smoke_test())
 }
@@ -1993,8 +2461,23 @@ pub async fn run_smoke_test() -> Result<()> {
     ensure_private_dir(&tmp_profile)?;
     let _dir_guard = SmokeDirGuard(tmp_profile.clone());
 
+    let http_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .user_agent(crate::chromium::CHROMIUM_USER_AGENT)
+        .build()
+        .ok();
+
     println!("[smoke] booting headless Chromium profile at {}", tmp_profile.display());
-    let eng = HeadlessEngine::start(&tmp_profile, None, None).await?;
+    let eng = HeadlessEngine::start(
+        &tmp_profile,
+        None,
+        None,
+        None,
+        http_client.as_ref(),
+        None,
+    )
+    .await?;
 
     let result: Result<()> = async {
         let wv = eng.cdp.eval_json("window.__gpuiAm.checkWidevine()").await?;
@@ -2020,8 +2503,7 @@ pub async fn run_smoke_test() -> Result<()> {
                 .unwrap_or(true)
         );
 
-        let charts_val = eng.cdp.eval_json("window.__gpuiAm.fetchCharts()").await?;
-        let charts: ChartsFeed = serde_json::from_value(charts_val)?;
+        let charts: ChartsFeed = eng.cdp.eval_as("window.__gpuiAm.fetchCharts()").await?;
         println!(
             "[smoke] Charts fetched: {} songs, {} albums, {} playlists",
             charts.songs.len(),
@@ -2032,11 +2514,10 @@ pub async fn run_smoke_test() -> Result<()> {
             return Err(anyhow!("Charts returned 0 songs"));
         }
 
-        let search_val = eng
+        let search: SearchResults = eng
             .cdp
-            .eval_json("window.__gpuiAm.search(\"Daft Punk\")")
+            .eval_as("window.__gpuiAm.search(\"Daft Punk\")")
             .await?;
-        let search: SearchResults = serde_json::from_value(search_val)?;
         println!(
             "[smoke] Search 'Daft Punk': {} songs, {} albums, {} artists",
             search.songs.len(),
@@ -2047,11 +2528,10 @@ pub async fn run_smoke_test() -> Result<()> {
             println!("[smoke] First match: '{}' — {}", first.title, first.artist);
         }
 
-        let nr_val = eng
+        let nr: NewReleasesFeed = eng
             .cdp
-            .eval_json("window.__gpuiAm.fetchNewReleases(false)")
+            .eval_as("window.__gpuiAm.fetchNewReleases(false)")
             .await?;
-        let nr: NewReleasesFeed = serde_json::from_value(nr_val)?;
         println!(
             "[smoke] NewReleases schema OK: {} for_you, has_mix={}, {} extra_shelves",
             nr.for_you.len(),
@@ -2158,5 +2638,37 @@ mod tests {
                 "Expected BLOCKED_HEADLESS_URLS to block: {url}"
             );
         }
+    }
+
+    #[test]
+    fn test_encode_base64_and_extract_index_asset() {
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        let html = r#"<script type="module" crossorigin src="/assets/index~Abc123.js"></script>"#;
+        assert_eq!(
+            extract_index_asset_path(html),
+            Some("/assets/index~Abc123.js")
+        );
+        assert!(is_apple_cookie_domain(".music.apple.com"));
+        assert!(is_apple_cookie_domain("apple.com"));
+        assert!(!is_apple_cookie_domain("evilapple.com"));
+
+        // Verify extract_dev_jwt accepts both {"typ":"JWT",...} and {"alg":"ES256",...} headers.
+        let hdr = encode_base64(br#"{"typ":"JWT","alg":"ES256"}"#)
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_");
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 86_400;
+        let payload = encode_base64(format!(r#"{{"iss":"APPLE","exp":{exp},"sub":"music"}}"#).as_bytes())
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_");
+        let sig = "A".repeat(40);
+        let jwt = format!("{hdr}.{payload}.{sig}");
+        let bundle = format!("const k=\"{jwt}\";");
+        assert_eq!(extract_dev_jwt(&bundle), Some(jwt.as_str()));
     }
 }

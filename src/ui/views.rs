@@ -1,14 +1,16 @@
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgba, uniform_list,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, div, list, px, rgba,
+    uniform_list,
 };
 
 use crate::model::{
     Album, BackendCommand, ContainerKind, DetailContent, LibraryItemKind, Playlist, Track,
-    format_duration_secs, format_release_date,
+    format_duration_shared, format_release_date,
 };
 use crate::ui::components::{
     ClickCallback, artwork_view, media_card, pill_button, pill_button_icon, track_row,
@@ -16,32 +18,174 @@ use crate::ui::components::{
 use crate::ui::icons::{Icon, icon};
 use crate::ui::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SOFT, BG_ELEVATED, BG_SURFACE, BG_SURFACE_HOVER, BG_WINDOW,
-    BORDER, STATUS_ERROR, STATUS_READY, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
+    BORDER, STATUS_ERROR, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
-use crate::ui::{AlbumSortField, AppleMusicApp, DetailKey, FocusedInput, NavRoute, SongSortField};
+use crate::ui::{
+    AlbumSortField, AppleMusicApp, DetailKey, DirtyPanes, FocusedInput, NavRoute, SongSortField,
+};
+
+#[derive(PartialEq, Eq)]
+enum FeedLayoutKey {
+    Home {
+        cols: usize,
+        is_authorized: bool,
+        preview_only: bool,
+        home_rev: u64,
+        charts_rev: u64,
+    },
+    NewReleases {
+        cols: usize,
+        is_authorized: bool,
+        new_releases_rev: u64,
+        charts_rev: u64,
+    },
+    Charts {
+        cols: usize,
+        charts_rev: u64,
+    },
+    Search {
+        cols: usize,
+        search_rev: u64,
+    },
+    ArtistDetail {
+        cols: usize,
+        req_key: String,
+        detail_rev: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum TrackSource {
+    HomeRecent,
+    HomeRec(usize),
+    HomeChartSongs,
+    NewReleasesExtra(usize),
+    ChartsSongs,
+    SearchSongs,
+    DetailArtistTopSongs,
+}
+
+#[derive(Clone, Copy)]
+enum ShelfSource {
+    HomeRecentMixed,
+    HomeRecMixed(usize),
+    HomeChartAlbums,
+    GuestRecentAlbums,
+    NewReleasesForYou,
+    NewReleasesExtraMixed(usize),
+    ChartsAlbums,
+    ChartsPlaylists,
+    SearchAlbums,
+    SearchPlaylists,
+    DetailArtistAlbums,
+}
+
+#[derive(Clone)]
+enum FeedRow {
+    HomeGuestBanner,
+    HomePreviewBanner,
+    NewReleasesGuestBanner,
+    NewReleasesMixHero,
+    SearchErrorBanner,
+    ArtistHero,
+    SectionHeader {
+        title: SharedString,
+        subtitle: Option<SharedString>,
+        top_gap: bool,
+    },
+    EmptyNote(SharedString),
+    TrackItem {
+        source: TrackSource,
+        prefix: &'static str,
+        index: usize,
+    },
+    CardShelfRow {
+        source: ShelfSource,
+        start: usize,
+        end: usize,
+    },
+    ArtistChipsRow {
+        start: usize,
+        end: usize,
+    },
+}
+
+struct FeedCacheSlot {
+    key: Option<FeedLayoutKey>,
+    list_state: ListState,
+    rows: Rc<Vec<FeedRow>>,
+}
+
+impl Default for FeedCacheSlot {
+    fn default() -> Self {
+        Self {
+            key: None,
+            list_state: ListState::new(0, ListAlignment::Top, px(320.)),
+            rows: Rc::new(Vec::new()),
+        }
+    }
+}
+
+impl FeedCacheSlot {
+    fn ensure(&mut self, key: FeedLayoutKey, build: impl FnOnce() -> Vec<FeedRow>) {
+        if self.key.as_ref() != Some(&key) {
+            let built = build();
+            let count = built.len();
+            self.key = Some(key);
+            self.rows = Rc::new(built);
+            self.list_state.reset(count);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct FeedListCache {
+    home: FeedCacheSlot,
+    new_releases: FeedCacheSlot,
+    charts: FeedCacheSlot,
+    search: FeedCacheSlot,
+    artist: FeedCacheSlot,
+}
 
 pub fn render_main_area(
     app: &mut AppleMusicApp,
+    feed_cache: &mut FeedListCache,
     main_width: Pixels,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
     let show_album_col = main_width >= px(640.);
+    let cols = (((f32::from(main_width) - 48.0).max(180.0)) / 184.0)
+        .floor()
+        .max(1.0) as usize;
+    let route = app.active_route.clone();
+    app.ensure_library_filtered_for(&route);
+
     let header = render_top_bar(app, cx);
-    let content = match app.active_route.clone() {
-        NavRoute::Home => render_home_view(app, show_album_col, cx),
-        NavRoute::NewReleases => render_new_releases_view(app, show_album_col, cx),
-        NavRoute::Charts => render_charts_view(app, show_album_col, cx),
-        NavRoute::Search => render_search_view(app, show_album_col, cx),
+    let content = match route {
+        NavRoute::Home => render_home_view(app, &mut feed_cache.home, cols, show_album_col, cx),
+        NavRoute::NewReleases => render_new_releases_view(
+            app,
+            &mut feed_cache.new_releases,
+            cols,
+            show_album_col,
+            cx,
+        ),
+        NavRoute::Charts => {
+            render_charts_view(app, &mut feed_cache.charts, cols, show_album_col, cx)
+        }
+        NavRoute::Search => {
+            render_search_view(app, &mut feed_cache.search, cols, show_album_col, cx)
+        }
         NavRoute::LibrarySongs => render_library_songs_view(app, show_album_col, cx),
-        NavRoute::LibraryAlbums => render_library_albums_view(app, main_width, cx),
+        NavRoute::LibraryAlbums => render_library_albums_view(app, cols, cx),
         NavRoute::LibraryArtists => render_library_artists_view(app, cx),
-        NavRoute::Detail(key) => render_detail_view(app, &key, show_album_col, cx),
+        NavRoute::Detail(key) => {
+            render_detail_view(app, &mut feed_cache.artist, &key, cols, show_album_col, cx)
+        }
     };
 
     div()
-        .flex_1()
-        .min_w_0()
-        .h_full()
+        .size_full()
         .bg(c(BG_WINDOW))
         .flex()
         .flex_col()
@@ -83,15 +227,21 @@ fn nav_arrow_btn(
 fn render_top_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> AnyElement {
     let can_back = !app.nav_stack.is_empty();
     let can_forward = !app.forward_stack.is_empty();
-    let title = match &app.active_route {
-        NavRoute::Home => "Home".to_string(),
-        NavRoute::NewReleases => "New Releases".to_string(),
-        NavRoute::Charts => "Top Charts".to_string(),
-        NavRoute::Search => "Catalog Search".to_string(),
-        NavRoute::LibrarySongs => format!("Songs ({})", app.filtered_song_indices.len()),
-        NavRoute::LibraryAlbums => format!("Albums ({})", app.filtered_album_indices.len()),
-        NavRoute::LibraryArtists => format!("Artists ({})", app.filtered_artist_indices.len()),
-        NavRoute::Detail(key) => key.title().to_string(),
+    let title: SharedString = match &app.active_route {
+        NavRoute::Home => SharedString::new_static("Home"),
+        NavRoute::NewReleases => SharedString::new_static("New Releases"),
+        NavRoute::Charts => SharedString::new_static("Top Charts"),
+        NavRoute::Search => SharedString::new_static("Catalog Search"),
+        NavRoute::LibrarySongs => {
+            SharedString::from(format!("Songs ({})", app.filtered_song_indices.len()))
+        }
+        NavRoute::LibraryAlbums => {
+            SharedString::from(format!("Albums ({})", app.filtered_album_indices.len()))
+        }
+        NavRoute::LibraryArtists => {
+            SharedString::from(format!("Artists ({})", app.filtered_artist_indices.len()))
+        }
+        NavRoute::Detail(key) => SharedString::from(key.title().to_string()),
     };
 
     let show_filter = matches!(
@@ -161,7 +311,7 @@ fn render_top_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> A
                 .border_color(if *is_err {
                     c(STATUS_ERROR)
                 } else {
-                    c(STATUS_READY)
+                    c(BORDER)
                 })
                 .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
                 .cursor_pointer()
@@ -171,7 +321,7 @@ fn render_top_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> A
                 .truncate()
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.notification = None;
-                    cx.notify();
+                    this.notify_panes(DirtyPanes::MAIN, cx);
                 }))
                 .child(msg.clone()),
         );
@@ -181,16 +331,16 @@ fn render_top_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> A
         let filter_focused = app.focused_input == FocusedInput::LibraryFilter;
         let empty = app.library_filter.is_empty();
         let filter_selected = filter_focused && app.select_all_active && !empty;
-        let text = if empty {
+        let text: SharedString = if empty {
             if filter_focused {
-                "Type to filter…".to_string()
+                SharedString::new_static("Type to filter…")
             } else {
-                "Filter library…".to_string()
+                SharedString::new_static("Filter library…")
             }
         } else if filter_focused && !filter_selected {
-            format!("{}|", app.library_filter)
+            SharedString::from(format!("{}|", app.library_filter))
         } else {
-            app.library_filter.clone()
+            SharedString::from(app.library_filter.clone())
         };
         right = right.child(
             div()
@@ -211,10 +361,16 @@ fn render_top_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> A
                 .gap_2()
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _ev, window, cx| {
+                    let was_search = this.focused_input == FocusedInput::CatalogSearch;
                     this.focused_input = FocusedInput::LibraryFilter;
                     this.select_all_active = false;
                     window.focus(&this.focus_handle, cx);
-                    cx.notify();
+                    let mask = if was_search {
+                        DirtyPanes::MAIN | DirtyPanes::SIDEBAR
+                    } else {
+                        DirtyPanes::MAIN
+                    };
+                    this.notify_panes(mask, cx);
                 }))
                 .child(
                     div()
@@ -259,8 +415,8 @@ fn render_top_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> A
                                 this.select_all_active = false;
                                 this.focused_input = FocusedInput::LibraryFilter;
                                 window.focus(&this.focus_handle, cx);
-                                this.recompute_library_filters();
-                                cx.notify();
+                                this.mark_library_filter_changed();
+                                this.notify_panes(DirtyPanes::MAIN, cx);
                             }))
                             .child(icon(Icon::X, 13.0, c(TEXT_MUTED))),
                     )
@@ -284,429 +440,310 @@ fn render_top_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> A
     row.into_any_element()
 }
 
+fn push_card_rows(rows: &mut Vec<FeedRow>, source: ShelfSource, total: usize, cols: usize) {
+    let step = cols.max(1);
+    let mut start = 0;
+    while start < total {
+        let end = (start + step).min(total);
+        rows.push(FeedRow::CardShelfRow { source, start, end });
+        start = end;
+    }
+}
+
+fn render_feed_list(
+    slot: &mut FeedCacheSlot,
+    show_album_col: bool,
+    cx: &Context<AppleMusicApp>,
+) -> AnyElement {
+    let rows = Rc::clone(&slot.rows);
+    let app_weak = cx.weak_entity();
+    div()
+        .flex_1()
+        .min_h_0()
+        .child(
+            list(slot.list_state.clone(), move |row_idx, _window, cx| {
+                let Some(row) = rows.get(row_idx) else {
+                    return div().into_any_element();
+                };
+                app_weak
+                    .update(cx, |app, app_cx| {
+                        div()
+                            .id(("feed-row", row_idx))
+                            .w_full()
+                            .child(render_feed_row(app, row, show_album_col, app_cx))
+                            .into_any_element()
+                    })
+                    .unwrap_or_else(|_| div().into_any_element())
+            })
+            .size_full()
+            .p_5(),
+        )
+        .into_any_element()
+}
+
 fn render_home_view(
     app: &mut AppleMusicApp,
+    slot: &mut FeedCacheSlot,
+    cols: usize,
     show_album_col: bool,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
-    let mut scroll = div()
-        .id("home-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_6();
+    let key = FeedLayoutKey::Home {
+        cols,
+        is_authorized: app.is_authorized,
+        preview_only: app.preview_only,
+        home_rev: app.home_rev,
+        charts_rev: app.charts_rev,
+    };
 
-    if !app.is_authorized {
-        scroll = scroll.child(
-            div()
-                .p_5()
-                .rounded(px(12.))
-                .bg(c(BG_SURFACE))
-                .border_1()
-                .border_color(c(BORDER))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(TEXT_PRIMARY))
-                                .child("Sign in to unlock your Apple Music library & full tracks"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(c(TEXT_SECONDARY))
-                                .child("One-click Apple sign-in opens the official login window once, saves your session cleanly, and syncs your songs, albums, playlists, and synced lyrics."),
-                        ),
-                )
-                .child(
-                    pill_button("home-signin-cta", "Sign In with Apple", true).on_click(
-                        cx.listener(|this, _ev, _window, _cx| {
-                            let _ = this.cmd_tx.send(BackendCommand::StartSignIn);
-                        }),
-                    ),
-                ),
-        );
-    } else if app.preview_only {
-        scroll = scroll.child(
-            div()
-                .px_4()
-                .py_3()
-                .rounded(px(10.))
-                .bg(c(BG_SURFACE))
-                .border_1()
-                .border_color(c(STATUS_WARN))
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(icon(Icon::Music2, 16.0, c(STATUS_WARN)))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child("Preview mode active: this Apple account does not currently have an active Apple Music subscription, so playback is limited to track previews."),
-                ),
-        );
-    }
-
-    let home = Arc::clone(&app.home);
-    let charts = Arc::clone(&app.charts);
-
-    if !home.recently_played_albums.is_empty() || !home.recently_played_playlists.is_empty() {
-        let mut shelf = div().flex().flex_wrap().gap_3();
-        for (i, album) in home.recently_played_albums.iter().enumerate() {
-            shelf = shelf.child(render_album_card(app, "home-rec-alb", i, album, cx));
+    slot.ensure(key, || {
+        let mut rows = Vec::new();
+        if !app.is_authorized {
+            rows.push(FeedRow::HomeGuestBanner);
+        } else if app.preview_only {
+            rows.push(FeedRow::HomePreviewBanner);
         }
-        for (i, pl) in home.recently_played_playlists.iter().enumerate() {
-            shelf = shelf.child(render_playlist_card(app, "home-rec-pl", i, pl, cx));
-        }
-        scroll = scroll.child(section_block("Recently Played", shelf));
-    }
 
-    if !home.recently_played_tracks.is_empty() {
-        let tracks: Arc<[Track]> = Arc::from(home.recently_played_tracks.as_slice());
-        scroll = scroll.child(section_block(
-            "Recent Tracks",
-            render_static_track_list(app, "home-recent-trk", tracks, show_album_col, cx),
-        ));
-    }
-
-    for (g_idx, group) in home.recommendations.iter().enumerate() {
-        if group.albums.is_empty() && group.playlists.is_empty() && group.tracks.is_empty() {
-            continue;
+        let recent_shelf_len =
+            app.home.recently_played_albums.len() + app.home.recently_played_playlists.len();
+        if recent_shelf_len > 0 {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Recently Played"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            push_card_rows(&mut rows, ShelfSource::HomeRecentMixed, recent_shelf_len, cols);
         }
-        let mut body = div().flex().flex_col().gap_3();
-        if !group.albums.is_empty() || !group.playlists.is_empty() {
-            let mut shelf = div().flex().flex_wrap().gap_3();
-            for (i, album) in group.albums.iter().enumerate() {
-                let prefix = format!("rec-{g_idx}-alb");
-                shelf = shelf.child(render_album_card_dyn(app, &prefix, i, album, cx));
+
+        if !app.home.recently_played_tracks.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Recent Tracks"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            for idx in 0..app.home.recently_played_tracks.len() {
+                rows.push(FeedRow::TrackItem {
+                    source: TrackSource::HomeRecent,
+                    prefix: "home-recent-trk",
+                    index: idx,
+                });
             }
-            for (i, pl) in group.playlists.iter().enumerate() {
-                let prefix = format!("rec-{g_idx}-pl");
-                shelf = shelf.child(render_playlist_card_dyn(app, &prefix, i, pl, cx));
+        }
+
+        for (g_idx, group) in app.home.recommendations.iter().enumerate() {
+            let mix_len = group.albums.len() + group.playlists.len();
+            if mix_len == 0 && group.tracks.is_empty() {
+                continue;
             }
-            body = body.child(shelf);
+            rows.push(FeedRow::SectionHeader {
+                title: group.title.clone(),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            if mix_len > 0 {
+                push_card_rows(&mut rows, ShelfSource::HomeRecMixed(g_idx), mix_len, cols);
+            }
+            for idx in 0..group.tracks.len() {
+                rows.push(FeedRow::TrackItem {
+                    source: TrackSource::HomeRec(g_idx),
+                    prefix: "home-rec-trk",
+                    index: idx,
+                });
+            }
         }
-        if !group.tracks.is_empty() {
-            let prefix = format!("rec-{g_idx}-trk");
-            let tracks: Arc<[Track]> = Arc::from(group.tracks.as_slice());
-            body = body.child(render_static_track_list(
-                app,
-                &prefix,
-                tracks,
-                show_album_col,
-                cx,
-            ));
-        }
-        scroll = scroll.child(section_block_owned(group.title.clone(), body));
-    }
 
-    if !charts.albums.is_empty() {
-        let mut shelf = div().flex().flex_wrap().gap_3();
-        for (i, album) in charts.albums.iter().take(12).enumerate() {
-            shelf = shelf.child(render_album_card(app, "home-chart-alb", i, album, cx));
+        if !app.charts.albums.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Top Albums"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            push_card_rows(
+                &mut rows,
+                ShelfSource::HomeChartAlbums,
+                app.charts.albums.len().min(12),
+                cols,
+            );
         }
-        scroll = scroll.child(section_block("Top Albums", shelf));
-    }
-    if !charts.songs.is_empty() {
-        let n = charts.songs.len().min(10);
-        let top10: Arc<[Track]> = Arc::from(&charts.songs[..n]);
-        scroll = scroll.child(section_block(
-            "Top Songs",
-            render_static_track_list(app, "home-chart-trk", top10, show_album_col, cx),
-        ));
-    }
 
-    scroll.into_any_element()
+        if !app.charts.songs.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Top Songs"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            for idx in 0..app.charts.songs.len().min(10) {
+                rows.push(FeedRow::TrackItem {
+                    source: TrackSource::HomeChartSongs,
+                    prefix: "home-chart-trk",
+                    index: idx,
+                });
+            }
+        }
+        rows
+    });
+
+    render_feed_list(slot, show_album_col, cx)
 }
 
 fn render_new_releases_view(
     app: &mut AppleMusicApp,
+    slot: &mut FeedCacheSlot,
+    cols: usize,
     show_album_col: bool,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
-    let feed = Arc::clone(&app.new_releases);
-    let guest_albums = Arc::clone(&app.guest_recent_albums);
-
-    let mut scroll = div()
-        .id("new-releases-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_6();
-
-    if !app.is_authorized {
-        scroll = scroll.child(
-            div()
-                .p_5()
-                .rounded(px(12.))
-                .bg(c(BG_SURFACE))
-                .border_1()
-                .border_color(c(BORDER))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(TEXT_PRIMARY))
-                                .child("Sign in to see New Releases from your artists"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(c(TEXT_SECONDARY))
-                                .child("Connect your Apple Music account to load personalized new albums and singles from artists you listen to, plus your weekly New Music Mix."),
-                        ),
-                )
-                .child(
-                    pill_button("nr-signin-cta", "Sign In with Apple", true).on_click(
-                        cx.listener(|this, _ev, _window, _cx| {
-                            let _ = this.cmd_tx.send(BackendCommand::StartSignIn);
-                        }),
-                    ),
-                ),
-        );
-
-        if !guest_albums.is_empty() {
-            let mut shelf = div().flex().flex_wrap().gap_3();
-            for (i, album) in guest_albums.iter().enumerate() {
-                shelf = shelf.child(render_release_card(app, "nr-guest-alb", i, album, cx));
-            }
-            scroll = scroll.child(section_block("Recent Chart Albums", shelf));
-        }
-
-        return scroll.into_any_element();
-    }
-
-    if feed.is_empty() {
+    if app.is_authorized && app.new_releases.is_empty() {
         return empty_state("Loading New Releases from artists you listen to…");
     }
 
-    if let Some(mix) = &feed.new_music_mix {
-        let art_path = app.artwork_for(mix.artwork_url.as_deref(), 300);
-        let subtitle = mix
-            .description
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Fresh tracks from artists you listen to, updated weekly.".to_string());
-        let pl_id_play = mix.id.clone();
-        let pl_id_open = mix.id.clone();
-        let pl_name = mix.name.clone();
-        let mix_title = mix.name.clone();
-        let is_lib = mix.is_library;
+    let key = FeedLayoutKey::NewReleases {
+        cols,
+        is_authorized: app.is_authorized,
+        new_releases_rev: app.new_releases_rev,
+        charts_rev: app.charts_rev,
+    };
 
-        scroll = scroll.child(
-            div()
-                .p_4()
-                .rounded(px(12.))
-                .bg(c(BG_SURFACE))
-                .border_1()
-                .border_color(c(BORDER))
-                .flex()
-                .items_center()
-                .gap_4()
-                .child(artwork_view(art_path, 88.0, 8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(ACCENT))
-                                .child("MADE FOR YOU"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(c(TEXT_PRIMARY))
-                                .truncate()
-                                .child(mix_title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(c(TEXT_SECONDARY))
-                                .line_clamp(2)
-                                .child(subtitle),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .flex_none()
-                        .child(
-                            pill_button_icon("nr-mix-play", Icon::Play, "Play", true).on_click(
-                                cx.listener(move |this, _ev, _window, _cx| {
-                                    this.play_container(
-                                        ContainerKind::Playlist,
-                                        pl_id_play.clone(),
-                                        None,
-                                    );
-                                }),
-                            ),
-                        )
-                        .child(pill_button("nr-mix-open", "Open", false).on_click(
-                            cx.listener(move |this, _ev, _window, cx| {
-                                this.open_playlist(
-                                    pl_id_open.clone(),
-                                    is_lib,
-                                    pl_name.clone(),
-                                    cx,
-                                );
-                            }),
-                        )),
-                ),
-        );
-    }
-
-    if !feed.for_you.is_empty() {
-        let mut shelf = div().flex().flex_wrap().gap_3();
-        for (i, album) in feed.for_you.iter().enumerate() {
-            shelf = shelf.child(render_release_card(app, "nr-for-you", i, album, cx));
-        }
-        scroll = scroll.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(TEXT_PRIMARY))
-                                .child("New Releases for You"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(c(TEXT_SECONDARY))
-                                .child("Latest albums & singles from artists you listen to"),
-                        ),
-                )
-                .child(shelf),
-        );
-    }
-
-    for (g_idx, group) in feed.extra_shelves.iter().enumerate() {
-        if group.albums.is_empty() && group.playlists.is_empty() && group.tracks.is_empty() {
-            continue;
-        }
-        let mut body = div().flex().flex_col().gap_3();
-        if !group.albums.is_empty() || !group.playlists.is_empty() {
-            let mut shelf = div().flex().flex_wrap().gap_3();
-            let alb_prefix = format!("nr-extra-{g_idx}-alb");
-            let pl_prefix = format!("nr-extra-{g_idx}-pl");
-            for (i, album) in group.albums.iter().enumerate() {
-                shelf = shelf.child(render_release_card(app, &alb_prefix, i, album, cx));
+    slot.ensure(key, || {
+        let mut rows = Vec::new();
+        if !app.is_authorized {
+            rows.push(FeedRow::NewReleasesGuestBanner);
+            if !app.guest_recent_album_indices.is_empty() {
+                rows.push(FeedRow::SectionHeader {
+                    title: SharedString::new_static("Recent Chart Albums"),
+                    subtitle: None,
+                    top_gap: true,
+                });
+                push_card_rows(
+                    &mut rows,
+                    ShelfSource::GuestRecentAlbums,
+                    app.guest_recent_album_indices.len(),
+                    cols,
+                );
             }
-            for (i, pl) in group.playlists.iter().enumerate() {
-                shelf = shelf.child(render_playlist_card_dyn(app, &pl_prefix, i, pl, cx));
-            }
-            body = body.child(shelf);
+            return rows;
         }
-        if !group.tracks.is_empty() {
-            let trk_prefix = format!("nr-extra-{g_idx}-trk");
-            let tracks: Arc<[Track]> = Arc::from(group.tracks.as_slice());
-            body = body.child(render_static_track_list(
-                app,
-                &trk_prefix,
-                tracks,
-                show_album_col,
-                cx,
-            ));
-        }
-        scroll = scroll.child(section_block_owned(group.title.clone(), body));
-    }
 
-    scroll.into_any_element()
+        if app.new_releases.new_music_mix.is_some() {
+            rows.push(FeedRow::NewReleasesMixHero);
+        }
+
+        if !app.new_releases.for_you.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("New Releases for You"),
+                subtitle: Some(SharedString::new_static(
+                    "Latest albums & singles from artists you listen to",
+                )),
+                top_gap: !rows.is_empty(),
+            });
+            push_card_rows(
+                &mut rows,
+                ShelfSource::NewReleasesForYou,
+                app.new_releases.for_you.len(),
+                cols,
+            );
+        }
+
+        for (g_idx, group) in app.new_releases.extra_shelves.iter().enumerate() {
+            let mix_len = group.albums.len() + group.playlists.len();
+            if mix_len == 0 && group.tracks.is_empty() {
+                continue;
+            }
+            rows.push(FeedRow::SectionHeader {
+                title: group.title.clone(),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            if mix_len > 0 {
+                push_card_rows(
+                    &mut rows,
+                    ShelfSource::NewReleasesExtraMixed(g_idx),
+                    mix_len,
+                    cols,
+                );
+            }
+            for idx in 0..group.tracks.len() {
+                rows.push(FeedRow::TrackItem {
+                    source: TrackSource::NewReleasesExtra(g_idx),
+                    prefix: "nr-extra-trk",
+                    index: idx,
+                });
+            }
+        }
+        rows
+    });
+
+    render_feed_list(slot, show_album_col, cx)
 }
 
 fn render_charts_view(
     app: &mut AppleMusicApp,
+    slot: &mut FeedCacheSlot,
+    cols: usize,
     show_album_col: bool,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
-    let charts = Arc::clone(&app.charts);
-
-    if charts.songs.is_empty() && charts.albums.is_empty() {
+    if app.charts.songs.is_empty() && app.charts.albums.is_empty() {
         return empty_state("Loading Top Charts from Apple Music…");
     }
 
-    let mut scroll = div()
-        .id("charts-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_6();
+    let key = FeedLayoutKey::Charts {
+        cols,
+        charts_rev: app.charts_rev,
+    };
 
-    if !charts.songs.is_empty() {
-        let songs: Arc<[Track]> = Arc::from(charts.songs.as_slice());
-        scroll = scroll.child(section_block(
-            "Top Songs",
-            render_static_track_list(app, "charts-song", songs, show_album_col, cx),
-        ));
-    }
-
-    if !charts.albums.is_empty() {
-        let mut shelf = div().flex().flex_wrap().gap_3();
-        for (i, album) in charts.albums.iter().enumerate() {
-            shelf = shelf.child(render_album_card(app, "charts-alb", i, album, cx));
+    slot.ensure(key, || {
+        let mut rows = Vec::new();
+        if !app.charts.songs.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Top Songs"),
+                subtitle: None,
+                top_gap: false,
+            });
+            for idx in 0..app.charts.songs.len() {
+                rows.push(FeedRow::TrackItem {
+                    source: TrackSource::ChartsSongs,
+                    prefix: "charts-song",
+                    index: idx,
+                });
+            }
         }
-        scroll = scroll.child(section_block("Top Albums", shelf));
-    }
-
-    if !charts.playlists.is_empty() {
-        let mut shelf = div().flex().flex_wrap().gap_3();
-        for (i, pl) in charts.playlists.iter().enumerate() {
-            shelf = shelf.child(render_playlist_card(app, "charts-pl", i, pl, cx));
+        if !app.charts.albums.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Top Albums"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            push_card_rows(
+                &mut rows,
+                ShelfSource::ChartsAlbums,
+                app.charts.albums.len(),
+                cols,
+            );
         }
-        scroll = scroll.child(section_block("Top Playlists", shelf));
-    }
+        if !app.charts.playlists.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Top Playlists"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            push_card_rows(
+                &mut rows,
+                ShelfSource::ChartsPlaylists,
+                app.charts.playlists.len(),
+                cols,
+            );
+        }
+        rows
+    });
 
-    scroll.into_any_element()
+    render_feed_list(slot, show_album_col, cx)
 }
 
 fn render_search_view(
     app: &mut AppleMusicApp,
+    slot: &mut FeedCacheSlot,
+    cols: usize,
     show_album_col: bool,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
@@ -714,18 +751,11 @@ fn render_search_view(
         return empty_state("Searching Apple Music catalog…");
     }
 
-    let search_error = app.search_error.clone();
+    let Some(res) = &app.search_results else {
+        let mut landing = div().flex_1().p_6().flex().flex_col().gap_5();
 
-    let Some(res) = app.search_results.clone() else {
-        let mut landing = div()
-            .flex_1()
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_5();
-
-        if let Some(err) = search_error {
-            landing = landing.child(search_error_banner(&err));
+        if let Some(err) = &app.search_error {
+            landing = landing.child(search_error_banner(err));
         }
 
         landing = landing.child(
@@ -764,14 +794,14 @@ fn render_search_view(
         && res.artists.is_empty()
         && res.playlists.is_empty()
     {
-        if let Some(err) = search_error {
+        if let Some(err) = &app.search_error {
             return div()
                 .flex_1()
                 .p_6()
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(search_error_banner(&err))
+                .child(search_error_banner(err))
                 .child(empty_state(&format!(
                     "No catalog results found for \"{}\".",
                     res.query
@@ -781,82 +811,661 @@ fn render_search_view(
         return empty_state(&format!("No catalog results found for \"{}\".", res.query));
     }
 
-    let mut scroll = div()
-        .id("search-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_6();
+    let key = FeedLayoutKey::Search {
+        cols,
+        search_rev: app.search_rev,
+    };
 
-    if let Some(err) = search_error {
-        scroll = scroll.child(search_error_banner(&err));
-    }
-
-    if !res.songs.is_empty() {
-        let songs: Arc<[Track]> = Arc::from(res.songs.as_slice());
-        scroll = scroll.child(section_block(
-            "Songs",
-            render_static_track_list(app, "search-song", songs, show_album_col, cx),
-        ));
-    }
-
-    if !res.albums.is_empty() {
-        let mut shelf = div().flex().flex_wrap().gap_3();
-        for (i, album) in res.albums.iter().enumerate() {
-            shelf = shelf.child(render_album_card(app, "search-alb", i, album, cx));
+    slot.ensure(key, || {
+        let mut rows = Vec::new();
+        if app.search_error.is_some() {
+            rows.push(FeedRow::SearchErrorBanner);
         }
-        scroll = scroll.child(section_block("Albums", shelf));
-    }
+        if !res.songs.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Songs"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            for idx in 0..res.songs.len() {
+                rows.push(FeedRow::TrackItem {
+                    source: TrackSource::SearchSongs,
+                    prefix: "search-song",
+                    index: idx,
+                });
+            }
+        }
+        if !res.albums.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Albums"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            push_card_rows(&mut rows, ShelfSource::SearchAlbums, res.albums.len(), cols);
+        }
+        if !res.artists.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Artists"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            let chip_step = cols.max(1);
+            let mut start = 0;
+            while start < res.artists.len() {
+                let end = (start + chip_step).min(res.artists.len());
+                rows.push(FeedRow::ArtistChipsRow { start, end });
+                start = end;
+            }
+        }
+        if !res.playlists.is_empty() {
+            rows.push(FeedRow::SectionHeader {
+                title: SharedString::new_static("Playlists"),
+                subtitle: None,
+                top_gap: !rows.is_empty(),
+            });
+            push_card_rows(
+                &mut rows,
+                ShelfSource::SearchPlaylists,
+                res.playlists.len(),
+                cols,
+            );
+        }
+        rows
+    });
 
-    if !res.artists.is_empty() {
-        let mut shelf = div().flex().flex_wrap().gap_2();
-        for (i, artist) in res.artists.iter().enumerate() {
-            let aid = artist.id.clone();
-            let aname = artist.name.clone();
-            let is_lib = artist.is_library;
-            let art_path = app.artwork_for(artist.artwork_url.as_deref(), 128);
-            shelf = shelf.child(
+    render_feed_list(slot, show_album_col, cx)
+}
+
+fn render_feed_row(
+    app: &mut AppleMusicApp,
+    row: &FeedRow,
+    show_album_col: bool,
+    cx: &mut Context<AppleMusicApp>,
+) -> AnyElement {
+    match row {
+        FeedRow::HomeGuestBanner => div()
+            .p_5()
+            .mb_4()
+            .rounded(px(12.))
+            .bg(c(BG_SURFACE))
+            .border_1()
+            .border_color(c(BORDER))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
                 div()
-                    .id(("search-artist", i))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.))
-                    .bg(c(BG_SURFACE))
-                    .border_1()
-                    .border_color(c(BORDER))
-                    .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
-                    .cursor_pointer()
                     .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.open_artist(aid.clone(), is_lib, aname.clone(), cx);
-                    }))
-                    .child(artwork_view(art_path, 36.0, 18.0))
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("Sign in to unlock your Apple Music library & full tracks"),
+                    )
                     .child(
                         div()
                             .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child(artist.name.clone()),
+                            .text_color(c(TEXT_SECONDARY))
+                            .child("One-click Apple sign-in opens the official login window once, saves your session cleanly, and syncs your songs, albums, playlists, and synced lyrics."),
                     ),
+            )
+            .child(
+                pill_button("home-signin-cta", "Sign In with Apple", true).on_click(
+                    cx.listener(|this, _ev, _window, _cx| {
+                        let _ = this.cmd_tx.send(BackendCommand::StartSignIn);
+                    }),
+                ),
+            )
+            .into_any_element(),
+
+        FeedRow::HomePreviewBanner => div()
+            .px_4()
+            .py_3()
+            .mb_4()
+            .rounded(px(10.))
+            .bg(c(BG_SURFACE))
+            .border_1()
+            .border_color(c(STATUS_WARN))
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(icon(Icon::Music2, 16.0, c(STATUS_WARN)))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child("Preview mode active: this Apple account does not currently have an active Apple Music subscription, so playback is limited to track previews."),
+            )
+            .into_any_element(),
+
+        FeedRow::NewReleasesGuestBanner => div()
+            .p_5()
+            .mb_4()
+            .rounded(px(12.))
+            .bg(c(BG_SURFACE))
+            .border_1()
+            .border_color(c(BORDER))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("Sign in to see New Releases from your artists"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child("Connect your Apple Music account to load personalized new albums and singles from artists you listen to, plus your weekly New Music Mix."),
+                    ),
+            )
+            .child(
+                pill_button("nr-signin-cta", "Sign In with Apple", true).on_click(
+                    cx.listener(|this, _ev, _window, _cx| {
+                        let _ = this.cmd_tx.send(BackendCommand::StartSignIn);
+                    }),
+                ),
+            )
+            .into_any_element(),
+
+        FeedRow::NewReleasesMixHero => {
+            let Some(mix) = &app.new_releases.new_music_mix else {
+                return div().into_any_element();
+            };
+            let card_size = app.card_art_size();
+            let art_path = app.artwork_for(mix.artwork_url.as_deref(), card_size, DirtyPanes::MAIN);
+            let subtitle = mix
+                .description
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    SharedString::new_static(
+                        "Fresh tracks from artists you listen to, updated weekly.",
+                    )
+                });
+            let pl_id_play = mix.id.to_string();
+            let pl_id_open = mix.id.to_string();
+            let pl_name = mix.name.to_string();
+            let mix_title = mix.name.clone();
+            let is_lib = mix.is_library;
+
+            div()
+                .pb_4()
+                .child(
+                    div()
+                        .p_4()
+                        .rounded(px(12.))
+                        .bg(c(BG_SURFACE))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .child(artwork_view(art_path, 88.0, 8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(ACCENT))
+                                        .child("MADE FOR YOU"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .truncate()
+                                        .child(mix_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .line_clamp(2)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_none()
+                                .child(
+                                    pill_button_icon("nr-mix-play", Icon::Play, "Play", true)
+                                        .on_click(cx.listener(move |this, _ev, _window, _cx| {
+                                            this.play_container(
+                                                ContainerKind::Playlist,
+                                                pl_id_play.clone(),
+                                                None,
+                                            );
+                                        })),
+                                )
+                                .child(pill_button("nr-mix-open", "Open", false).on_click(
+                                    cx.listener(move |this, _ev, _window, cx| {
+                                        this.open_playlist(
+                                            pl_id_open.clone(),
+                                            is_lib,
+                                            pl_name.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        FeedRow::SearchErrorBanner => {
+            let err = app.search_error.as_deref().unwrap_or("");
+            div().pb_4().child(search_error_banner(err)).into_any_element()
+        }
+
+        FeedRow::ArtistHero => {
+            let NavRoute::Detail(key) = &app.active_route else {
+                return div().into_any_element();
+            };
+            let req_key = key.request_id();
+            let Some(detail_arc) = app.details_cache.get(&req_key).cloned() else {
+                return div().into_any_element();
+            };
+            let DetailContent::Artist {
+                artist,
+                top_songs,
+                ..
+            } = &*detail_arc
+            else {
+                return div().into_any_element();
+            };
+            let card_size = app.card_art_size();
+            let art_path =
+                app.artwork_for(artist.artwork_url.as_deref(), card_size, DirtyPanes::MAIN);
+            let top_play = Arc::clone(top_songs);
+            let top_shuf = Arc::clone(top_songs);
+
+            let mut info_col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(ACCENT))
+                        .child("ARTIST"),
+                )
+                .child(
+                    div()
+                        .text_size(px(26.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .truncate()
+                        .child(artist.name.clone()),
+                );
+
+            if !top_songs.is_empty() {
+                info_col = info_col.child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            pill_button_icon(
+                                "detail-art-play",
+                                Icon::Play,
+                                "Play Top Songs",
+                                true,
+                            )
+                            .on_click(cx.listener(move |this, _ev, _window, _cx| {
+                                this.play_track_list(&top_play, 0, None);
+                            })),
+                        )
+                        .child(
+                            pill_button_icon("detail-art-shuf", Icon::Shuffle, "Shuffle", false)
+                                .on_click(cx.listener(move |this, _ev, _window, _cx| {
+                                    this.play_track_list(&top_shuf, 0, Some(true));
+                                })),
+                        ),
+                );
+            }
+
+            div()
+                .flex()
+                .items_center()
+                .gap_5()
+                .pb_4()
+                .border_b_1()
+                .border_color(c(BORDER))
+                .child(artwork_view(art_path, 128.0, 64.0))
+                .child(info_col)
+                .into_any_element()
+        }
+
+        FeedRow::SectionHeader {
+            title,
+            subtitle,
+            top_gap,
+        } => {
+            let mut hdr = div().flex().flex_col().gap_0p5().pb_3();
+            if *top_gap {
+                hdr = hdr.pt_6();
+            }
+            hdr = hdr.child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(title.clone()),
             );
+            if let Some(sub) = subtitle {
+                hdr = hdr.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(sub.clone()),
+                );
+            }
+            hdr.into_any_element()
         }
-        scroll = scroll.child(section_block("Artists", shelf));
-    }
 
-    if !res.playlists.is_empty() {
-        let mut shelf = div().flex().flex_wrap().gap_3();
-        for (i, pl) in res.playlists.iter().enumerate() {
-            shelf = shelf.child(render_playlist_card(app, "search-pl", i, pl, cx));
+        FeedRow::EmptyNote(msg) => div()
+            .py_8()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.))
+            .text_color(c(TEXT_MUTED))
+            .child(msg.clone())
+            .into_any_element(),
+
+        FeedRow::TrackItem {
+            source,
+            prefix,
+            index,
+        } => {
+            let Some(tracks) = resolve_track_source(app, *source) else {
+                return div().into_any_element();
+            };
+            render_single_track_row(app, prefix, tracks, *index, show_album_col, cx)
         }
-        scroll = scroll.child(section_block("Playlists", shelf));
-    }
 
-    scroll.into_any_element()
+        FeedRow::CardShelfRow { source, start, end } => {
+            let mut row = div().w_full().pb_3().flex().items_start().gap_3();
+            match *source {
+                ShelfSource::HomeRecentMixed => {
+                    let albums_len = app.home.recently_played_albums.len();
+                    let home = Arc::clone(&app.home);
+                    for i in *start..*end {
+                        if i < albums_len {
+                            row = row.child(render_album_card(
+                                app,
+                                "home-rec-alb",
+                                i,
+                                &home.recently_played_albums[i],
+                                cx,
+                            ));
+                        } else {
+                            let pi = i - albums_len;
+                            if let Some(pl) = home.recently_played_playlists.get(pi) {
+                                row = row.child(render_playlist_card(
+                                    app,
+                                    "home-rec-pl",
+                                    pi,
+                                    pl,
+                                    cx,
+                                ));
+                            }
+                        }
+                    }
+                }
+                ShelfSource::HomeRecMixed(g_idx) => {
+                    let home = Arc::clone(&app.home);
+                    if let Some(group) = home.recommendations.get(g_idx) {
+                        let albums_len = group.albums.len();
+                        for i in *start..*end {
+                            if i < albums_len {
+                                row = row.child(render_album_card(
+                                    app,
+                                    "home-grp-alb",
+                                    i,
+                                    &group.albums[i],
+                                    cx,
+                                ));
+                            } else {
+                                let pi = i - albums_len;
+                                if let Some(pl) = group.playlists.get(pi) {
+                                    row = row.child(render_playlist_card(
+                                        app,
+                                        "home-grp-pl",
+                                        pi,
+                                        pl,
+                                        cx,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                ShelfSource::HomeChartAlbums => {
+                    let charts = Arc::clone(&app.charts);
+                    for i in *start..*end {
+                        if let Some(album) = charts.albums.get(i) {
+                            row = row.child(render_album_card(
+                                app,
+                                "home-chart-alb",
+                                i,
+                                album,
+                                cx,
+                            ));
+                        }
+                    }
+                }
+                ShelfSource::GuestRecentAlbums => {
+                    let charts = Arc::clone(&app.charts);
+                    for i in *start..*end {
+                        if let Some(&alb_idx) = app.guest_recent_album_indices.get(i)
+                            && let Some(album) = charts.albums.get(alb_idx)
+                        {
+                            row = row.child(render_release_card(
+                                app,
+                                "nr-guest-alb",
+                                i,
+                                album,
+                                cx,
+                            ));
+                        }
+                    }
+                }
+                ShelfSource::NewReleasesForYou => {
+                    let nr = Arc::clone(&app.new_releases);
+                    for i in *start..*end {
+                        if let Some(album) = nr.for_you.get(i) {
+                            row = row.child(render_release_card(app, "nr-for-you", i, album, cx));
+                        }
+                    }
+                }
+                ShelfSource::NewReleasesExtraMixed(g_idx) => {
+                    let nr = Arc::clone(&app.new_releases);
+                    if let Some(group) = nr.extra_shelves.get(g_idx) {
+                        let albums_len = group.albums.len();
+                        for i in *start..*end {
+                            if i < albums_len {
+                                row = row.child(render_release_card(
+                                    app,
+                                    "nr-extra-alb",
+                                    i,
+                                    &group.albums[i],
+                                    cx,
+                                ));
+                            } else {
+                                let pi = i - albums_len;
+                                if let Some(pl) = group.playlists.get(pi) {
+                                    row = row.child(render_playlist_card(
+                                        app,
+                                        "nr-extra-pl",
+                                        pi,
+                                        pl,
+                                        cx,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                ShelfSource::ChartsAlbums => {
+                    let charts = Arc::clone(&app.charts);
+                    for i in *start..*end {
+                        if let Some(album) = charts.albums.get(i) {
+                            row = row.child(render_album_card(app, "charts-alb", i, album, cx));
+                        }
+                    }
+                }
+                ShelfSource::ChartsPlaylists => {
+                    let charts = Arc::clone(&app.charts);
+                    for i in *start..*end {
+                        if let Some(pl) = charts.playlists.get(i) {
+                            row = row.child(render_playlist_card(app, "charts-pl", i, pl, cx));
+                        }
+                    }
+                }
+                ShelfSource::SearchAlbums => {
+                    if let Some(res) = app.search_results.clone() {
+                        for i in *start..*end {
+                            if let Some(album) = res.albums.get(i) {
+                                row = row.child(render_album_card(app, "search-alb", i, album, cx));
+                            }
+                        }
+                    }
+                }
+                ShelfSource::SearchPlaylists => {
+                    if let Some(res) = app.search_results.clone() {
+                        for i in *start..*end {
+                            if let Some(pl) = res.playlists.get(i) {
+                                row = row.child(render_playlist_card(app, "search-pl", i, pl, cx));
+                            }
+                        }
+                    }
+                }
+                ShelfSource::DetailArtistAlbums => {
+                    let req_key = match &app.active_route {
+                        NavRoute::Detail(k) => Some(k.request_id()),
+                        _ => None,
+                    };
+                    if let Some(req) = req_key
+                        && let Some(detail) = app.details_cache.get(&req).cloned()
+                        && let DetailContent::Artist { albums, .. } = &*detail
+                    {
+                        for i in *start..*end {
+                            if let Some(album) = albums.get(i) {
+                                row = row.child(render_album_card(app, "dart-alb", i, album, cx));
+                            }
+                        }
+                    }
+                }
+            }
+            row.into_any_element()
+        }
+
+        FeedRow::ArtistChipsRow { start, end } => {
+            let mut shelf = div().w_full().pb_2().flex().flex_wrap().gap_2();
+            if let Some(res) = app.search_results.clone() {
+                let thumb_size = app.thumb_art_size();
+                for i in *start..*end {
+                    let Some(artist) = res.artists.get(i) else {
+                        continue;
+                    };
+                    let aid = artist.id.to_string();
+                    let aname = artist.name.to_string();
+                    let is_lib = artist.is_library;
+                    let art_path = app.artwork_for(
+                        artist.artwork_url.as_deref(),
+                        thumb_size,
+                        DirtyPanes::MAIN,
+                    );
+                    shelf = shelf.child(
+                        div()
+                            .id(("search-artist", i))
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.))
+                            .bg(c(BG_SURFACE))
+                            .border_1()
+                            .border_color(c(BORDER))
+                            .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.open_artist(aid.clone(), is_lib, aname.clone(), cx);
+                            }))
+                            .child(artwork_view(art_path, 36.0, 18.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(artist.name.clone()),
+                            ),
+                    );
+                }
+            }
+            shelf.into_any_element()
+        }
+    }
+}
+
+fn resolve_track_source(app: &AppleMusicApp, source: TrackSource) -> Option<Arc<[Track]>> {
+    match source {
+        TrackSource::HomeRecent => Some(Arc::clone(&app.home.recently_played_tracks)),
+        TrackSource::HomeRec(g_idx) => app
+            .home
+            .recommendations
+            .get(g_idx)
+            .map(|g| Arc::clone(&g.tracks)),
+        TrackSource::HomeChartSongs => Some(Arc::clone(&app.charts.songs)),
+        TrackSource::NewReleasesExtra(g_idx) => app
+            .new_releases
+            .extra_shelves
+            .get(g_idx)
+            .map(|g| Arc::clone(&g.tracks)),
+        TrackSource::ChartsSongs => Some(Arc::clone(&app.charts.songs)),
+        TrackSource::SearchSongs => app.search_results.as_ref().map(|r| Arc::clone(&r.songs)),
+        TrackSource::DetailArtistTopSongs => {
+            let NavRoute::Detail(key) = &app.active_route else {
+                return None;
+            };
+            let req = key.request_id();
+            let detail = app.details_cache.get(&req)?;
+            match &**detail {
+                DetailContent::Artist { top_songs, .. } => Some(Arc::clone(top_songs)),
+                _ => None,
+            }
+        }
+    }
 }
 
 fn render_library_songs_view(
@@ -889,9 +1498,9 @@ fn render_library_songs_view(
     for (idx, (field, label)) in sort_options.into_iter().enumerate() {
         let is_active = active_sort == field;
         let text = if is_active && field != SongSortField::Default {
-            format!("{label} {}", if sort_asc { "↑" } else { "↓" })
+            SharedString::from(format!("{label} {}", if sort_asc { "↑" } else { "↓" }))
         } else {
-            label.to_string()
+            SharedString::new_static(label)
         };
         sort_pills = sort_pills.child(sort_pill_btn(
             ("song-sort", idx),
@@ -956,7 +1565,8 @@ fn render_library_songs_view(
                     "library-songs-list",
                     count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let now_playing = this.playback.now_playing.clone();
+                        let thumb_size = this.thumb_art_size();
+                        let now_playing = this.playback.now_playing.as_ref();
                         let is_playing = this.playback.state.is_playing();
                         let mut rows = Vec::with_capacity(range.len());
 
@@ -968,16 +1578,17 @@ fn render_library_songs_view(
                                 continue;
                             };
                             let art_path = if show_album_col {
-                                this.artwork_for(track.artwork_url.as_deref(), 128)
+                                this.artwork_for(
+                                    track.artwork_url.as_deref(),
+                                    thumb_size,
+                                    DirtyPanes::MAIN,
+                                )
                             } else {
                                 None
                             };
-                            let is_current = now_playing
-                                .as_ref()
-                                .is_some_and(|np| np.matches_track(track));
+                            let is_current = now_playing.is_some_and(|np| np.matches_track(track));
                             let next_id = track.effective_play_id().to_string();
                             let later_id = next_id.clone();
-                            let track_snapshot = track.clone();
 
                             let open_artist: ClickCallback =
                                 Box::new(cx.listener(move |this, _ev, _window, cx| {
@@ -995,7 +1606,7 @@ fn render_library_songs_view(
                             rows.push(track_row(
                                 "libsong",
                                 vis_idx,
-                                &track_snapshot,
+                                track,
                                 art_path,
                                 is_current,
                                 is_playing,
@@ -1033,7 +1644,7 @@ fn render_library_songs_view(
 
 fn render_library_albums_view(
     app: &mut AppleMusicApp,
-    main_width: Pixels,
+    cols: usize,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
     if !app.is_authorized && app.library_albums.is_empty() {
@@ -1048,9 +1659,6 @@ fn render_library_albums_view(
         });
     }
 
-    let cols = (((f32::from(main_width) - 48.0).max(180.0)) / 184.0)
-        .floor()
-        .max(1.0) as usize;
     let row_count = count.div_ceil(cols);
 
     let (active_sort, sort_asc) = app.album_sort;
@@ -1065,9 +1673,9 @@ fn render_library_albums_view(
     for (idx, (field, label)) in sort_options.into_iter().enumerate() {
         let is_active = active_sort == field;
         let text = if is_active && field != AlbumSortField::Default {
-            format!("{label} {}", if sort_asc { "↑" } else { "↓" })
+            SharedString::from(format!("{label} {}", if sort_asc { "↑" } else { "↓" }))
         } else {
-            label.to_string()
+            SharedString::new_static(label)
         };
         sort_pills = sort_pills.child(sort_pill_btn(
             ("album-sort", idx),
@@ -1106,6 +1714,7 @@ fn render_library_albums_view(
                     "lib-albums-grid",
                     row_count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let library_albums = Arc::clone(&this.library_albums);
                         let mut rows = Vec::with_capacity(range.len());
                         for row_idx in range {
                             let start = row_idx * cols;
@@ -1113,10 +1722,10 @@ fn render_library_albums_view(
                             let mut row = div().w_full().h(px(236.)).flex().items_start().gap_3();
                             for vis_i in start..end {
                                 if let Some(&alb_idx) = this.filtered_album_indices.get(vis_i)
-                                    && let Some(album) = this.library_albums.get(alb_idx).cloned()
+                                    && let Some(album) = library_albums.get(alb_idx)
                                 {
                                     row = row.child(render_album_card(
-                                        this, "lib-alb", vis_i, &album, cx,
+                                        this, "lib-alb", vis_i, album, cx,
                                     ));
                                 }
                             }
@@ -1167,6 +1776,7 @@ fn render_library_artists_view(
                     "lib-artists-list",
                     count,
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        let thumb_size = this.thumb_art_size();
                         let mut rows = Vec::with_capacity(range.len());
                         for vis_i in range {
                             let Some(&art_idx) = this.filtered_artist_indices.get(vis_i) else {
@@ -1176,7 +1786,11 @@ fn render_library_artists_view(
                                 continue;
                             };
                             let name = artist.name.clone();
-                            let art_path = this.artwork_for(artist.artwork_url.as_deref(), 128);
+                            let art_path = this.artwork_for(
+                                artist.artwork_url.as_deref(),
+                                thumb_size,
+                                DirtyPanes::MAIN,
+                            );
                             rows.push(
                                 div()
                                     .id(("lib-artist", vis_i))
@@ -1191,11 +1805,15 @@ fn render_library_artists_view(
                                     .justify_between()
                                     .gap_3()
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        if let Some(a) = this.library_artists.get(art_idx).cloned()
-                                        {
-                                            let target_id = a.catalog_id.unwrap_or(a.id);
+                                        if let Some(a) = this.library_artists.get(art_idx) {
+                                            let target_id = a
+                                                .catalog_id
+                                                .as_ref()
+                                                .unwrap_or(&a.id)
+                                                .to_string();
                                             let is_lib = target_id.starts_with("r.");
-                                            this.open_artist(target_id, is_lib, a.name, cx);
+                                            let title = a.name.to_string();
+                                            this.open_artist(target_id, is_lib, title, cx);
                                         }
                                     }))
                                     .child(
@@ -1231,7 +1849,9 @@ fn render_library_artists_view(
 
 fn render_detail_view(
     app: &mut AppleMusicApp,
+    artist_slot: &mut FeedCacheSlot,
     key: &DetailKey,
+    cols: usize,
     show_album_col: bool,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
@@ -1239,11 +1859,13 @@ fn render_detail_view(
     let Some(detail) = app.details_cache.get(&req_key).cloned() else {
         return empty_state("Loading details…");
     };
+    let card_size = app.card_art_size();
 
     match &*detail {
         DetailContent::Album { album, tracks } => {
-            let art_path = app.artwork_for(album.artwork_url.as_deref(), 300);
-            let mut extra_meta = Vec::new();
+            let art_path =
+                app.artwork_for(album.artwork_url.as_deref(), card_size, DirtyPanes::MAIN);
+            let mut extra_meta: Vec<SharedString> = Vec::new();
             if let Some(date_str) = album
                 .release_date
                 .as_deref()
@@ -1262,24 +1884,25 @@ fn render_detail_view(
             let summary_text = format!(
                 "{} {track_word} · {}",
                 tracks.len(),
-                format_duration_secs(total_secs)
+                format_duration_shared(total_secs)
             );
 
-            let album_id_play = album.id.clone();
-            let album_id_shuf = album.id.clone();
+            let album_id_play = album.id.to_string();
+            let album_id_shuf = album.id.to_string();
             let add_lib_id = album
                 .catalog_id
-                .clone()
-                .unwrap_or_else(|| album.id.clone());
+                .as_ref()
+                .unwrap_or(&album.id)
+                .to_string();
             let in_library = album.is_library
-                || app.library_catalog_album_ids.contains(&album.id)
+                || app.library_catalog_album_ids.contains(album.id.as_str())
                 || album
                     .catalog_id
                     .as_ref()
-                    .is_some_and(|cid| app.library_catalog_album_ids.contains(cid));
+                    .is_some_and(|cid| app.library_catalog_album_ids.contains(cid.as_str()));
 
             let artist_name_btn = album.artist.clone();
-            let artist_id_nav = album.artist_id.clone();
+            let artist_id_nav = album.artist_id.as_ref().map(|s| s.to_string());
 
             let mut actions = div()
                 .flex()
@@ -1358,18 +1981,22 @@ fn render_detail_view(
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             if let Some(aid) = artist_id_nav.clone() {
                                 let is_lib = aid.starts_with("r.");
-                                this.open_artist(aid, is_lib, artist_name_btn.clone(), cx);
+                                this.open_artist(aid, is_lib, artist_name_btn.to_string(), cx);
                             } else if let Some(found) = this
                                 .library_artists
                                 .iter()
                                 .find(|a| a.name.eq_ignore_ascii_case(&artist_name_btn))
-                                .cloned()
                             {
-                                let target_id = found.catalog_id.unwrap_or(found.id);
+                                let target_id = found
+                                    .catalog_id
+                                    .as_ref()
+                                    .unwrap_or(&found.id)
+                                    .to_string();
                                 let is_lib = target_id.starts_with("r.");
-                                this.open_artist(target_id, is_lib, found.name, cx);
+                                let name = found.name.to_string();
+                                this.open_artist(target_id, is_lib, name, cx);
                             } else {
-                                this.search_query = artist_name_btn.clone();
+                                this.search_query = artist_name_btn.to_string();
                                 this.trigger_catalog_search(cx);
                             }
                         }))
@@ -1458,8 +2085,8 @@ fn render_detail_view(
                                 let DetailContent::Album { tracks, .. } = &*detail_arc else {
                                     return Vec::new();
                                 };
-                                let tracks_arc: Arc<[Track]> = Arc::from(tracks.as_slice());
-                                render_detail_track_range(this, "dalb", tracks_arc, range, false, cx)
+                                let tracks_arc = Arc::clone(tracks);
+                                render_detail_track_range(this, "dalb", &tracks_arc, range, false, cx)
                             }),
                         )
                         .size_full()
@@ -1469,10 +2096,11 @@ fn render_detail_view(
                 .into_any_element()
         }
         DetailContent::Playlist { playlist, tracks } => {
-            let art_path = app.artwork_for(playlist.artwork_url.as_deref(), 300);
-            let pl_id_play = playlist.id.clone();
-            let pl_id_shuf = playlist.id.clone();
-            let pl_id_lib = playlist.id.clone();
+            let art_path =
+                app.artwork_for(playlist.artwork_url.as_deref(), card_size, DirtyPanes::MAIN);
+            let pl_id_play = playlist.id.to_string();
+            let pl_id_shuf = playlist.id.to_string();
+            let pl_id_lib = playlist.id.to_string();
             let show_add = app.is_authorized && !playlist.is_library;
 
             let total_secs: f64 = tracks.iter().map(|t| t.duration_secs()).sum();
@@ -1480,7 +2108,7 @@ fn render_detail_view(
             let summary_text = format!(
                 "{} {track_word} · {}",
                 tracks.len(),
-                format_duration_secs(total_secs)
+                format_duration_shared(total_secs)
             );
 
             let mut actions = div()
@@ -1608,11 +2236,11 @@ fn render_detail_view(
                                 let DetailContent::Playlist { tracks, .. } = &*detail_arc else {
                                     return Vec::new();
                                 };
-                                let tracks_arc: Arc<[Track]> = Arc::from(tracks.as_slice());
+                                let tracks_arc = Arc::clone(tracks);
                                 render_detail_track_range(
                                     this,
                                     "dpl",
-                                    tracks_arc,
+                                    &tracks_arc,
                                     range,
                                     show_album_col,
                                     cx,
@@ -1626,219 +2254,157 @@ fn render_detail_view(
                 .into_any_element()
         }
         DetailContent::Artist {
-            artist,
-            top_songs,
-            albums,
+            top_songs, albums, ..
         } => {
-            let art_path = app.artwork_for(artist.artwork_url.as_deref(), 300);
-            let top_songs_arc: Arc<[Track]> = Arc::from(top_songs.as_slice());
-            let top_play = Arc::clone(&top_songs_arc);
-            let top_shuf = Arc::clone(&top_songs_arc);
-
-            let mut info_col = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c(ACCENT))
-                        .child("ARTIST"),
-                )
-                .child(
-                    div()
-                        .text_size(px(26.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(c(TEXT_PRIMARY))
-                        .truncate()
-                        .child(artist.name.clone()),
-                );
-
-            if !top_songs.is_empty() {
-                info_col = info_col.child(
-                    div()
-                        .pt_1()
-                        .flex()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            pill_button_icon("detail-art-play", Icon::Play, "Play Top Songs", true)
-                                .on_click(cx.listener(move |this, _ev, _window, _cx| {
-                                    this.play_track_list(&top_play, 0, None);
-                                })),
-                        )
-                        .child(
-                            pill_button_icon("detail-art-shuf", Icon::Shuffle, "Shuffle", false)
-                                .on_click(cx.listener(move |this, _ev, _window, _cx| {
-                                    this.play_track_list(&top_shuf, 0, Some(true));
-                                })),
-                        ),
-                );
-            }
-
-            let mut scroll = div()
-                .id(SharedString::from(format!("detail-artist-scroll-{req_key}")))
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_5()
-                .flex()
-                .flex_col()
-                .gap_6()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_5()
-                        .pb_4()
-                        .border_b_1()
-                        .border_color(c(BORDER))
-                        .child(artwork_view(art_path, 128.0, 64.0))
-                        .child(info_col),
-                );
-
-            if !top_songs.is_empty() {
-                scroll = scroll.child(section_block(
-                    "Top Songs",
-                    render_static_track_list(
-                        app,
-                        "dart-song",
-                        top_songs_arc,
-                        show_album_col,
-                        cx,
-                    ),
-                ));
-            }
-            if !albums.is_empty() {
-                let mut shelf = div().flex().flex_wrap().gap_3();
-                for (i, album) in albums.iter().enumerate() {
-                    shelf = shelf.child(render_album_card(app, "dart-alb", i, album, cx));
+            let layout_key = FeedLayoutKey::ArtistDetail {
+                cols,
+                req_key,
+                detail_rev: app.detail_rev,
+            };
+            artist_slot.ensure(layout_key, || {
+                let mut rows = vec![FeedRow::ArtistHero];
+                if !top_songs.is_empty() {
+                    rows.push(FeedRow::SectionHeader {
+                        title: SharedString::new_static("Top Songs"),
+                        subtitle: None,
+                        top_gap: true,
+                    });
+                    for idx in 0..top_songs.len() {
+                        rows.push(FeedRow::TrackItem {
+                            source: TrackSource::DetailArtistTopSongs,
+                            prefix: "dart-song",
+                            index: idx,
+                        });
+                    }
                 }
-                scroll = scroll.child(section_block("Albums", shelf));
-            }
-            if top_songs.is_empty() && albums.is_empty() {
-                scroll = scroll.child(empty_state(
-                    "No songs or albums available for this artist.",
-                ));
-            }
+                if !albums.is_empty() {
+                    rows.push(FeedRow::SectionHeader {
+                        title: SharedString::new_static("Albums"),
+                        subtitle: None,
+                        top_gap: true,
+                    });
+                    push_card_rows(&mut rows, ShelfSource::DetailArtistAlbums, albums.len(), cols);
+                }
+                if top_songs.is_empty() && albums.is_empty() {
+                    rows.push(FeedRow::EmptyNote(SharedString::new_static(
+                        "No songs or albums available for this artist.",
+                    )));
+                }
+                rows
+            });
 
-            scroll.into_any_element()
+            render_feed_list(artist_slot, show_album_col, cx)
         }
     }
 }
 
+fn render_single_track_row(
+    app: &mut AppleMusicApp,
+    prefix: &'static str,
+    tracks: Arc<[Track]>,
+    idx: usize,
+    show_album_col: bool,
+    cx: &mut Context<AppleMusicApp>,
+) -> AnyElement {
+    let Some(track) = tracks.get(idx) else {
+        return div().into_any_element();
+    };
+    let thumb_size = app.thumb_art_size();
+    let art_path = if show_album_col {
+        app.artwork_for(track.artwork_url.as_deref(), thumb_size, DirtyPanes::MAIN)
+    } else {
+        None
+    };
+    let is_current = app
+        .playback
+        .now_playing
+        .as_ref()
+        .is_some_and(|np| np.matches_track(track));
+    let is_playing = app.playback.state.is_playing();
+    let next_id = track.effective_play_id().to_string();
+    let later_id = next_id.clone();
+
+    let in_library = track.is_library
+        || track
+            .effective_catalog_id()
+            .is_some_and(|cid| app.library_catalog_song_ids.contains(cid));
+    let add_id = track
+        .effective_catalog_id()
+        .filter(|_| app.is_authorized && !in_library)
+        .map(str::to_string);
+
+    let add_cb: Option<ClickCallback> = add_id.map(|cid| {
+        Box::new(cx.listener(move |this, _ev, _window, _cx| {
+            let _ = this.cmd_tx.send(BackendCommand::AddToLibrary {
+                kind: LibraryItemKind::Songs,
+                id: cid.clone(),
+            });
+        })) as ClickCallback
+    });
+
+    let tracks_for_play = Arc::clone(&tracks);
+    let tracks_for_art = Arc::clone(&tracks);
+    let tracks_for_alb = Arc::clone(&tracks);
+
+    let open_artist: ClickCallback = Box::new(cx.listener(move |this, _ev, _window, cx| {
+        if let Some(t) = tracks_for_art.get(idx) {
+            this.open_track_artist(t, cx);
+        }
+    }));
+    let open_album: ClickCallback = Box::new(cx.listener(move |this, _ev, _window, cx| {
+        if let Some(t) = tracks_for_alb.get(idx) {
+            this.open_track_album(t, cx);
+        }
+    }));
+
+    track_row(
+        prefix,
+        idx,
+        track,
+        art_path,
+        is_current,
+        is_playing,
+        show_album_col,
+        in_library,
+        cx.listener(move |this, _ev, _window, _cx| {
+            this.play_track_list(&tracks_for_play, idx, None);
+        }),
+        cx.listener(move |this, _ev, _window, cx| {
+            let _ = this.cmd_tx.send(BackendCommand::PlayNext(next_id.clone()));
+            this.set_notification("Playing next", false, cx);
+        }),
+        cx.listener(move |this, _ev, _window, cx| {
+            let _ = this
+                .cmd_tx
+                .send(BackendCommand::PlayLater(later_id.clone()));
+            this.set_notification("Added to end of queue", false, cx);
+        }),
+        add_cb,
+        Some(open_artist),
+        Some(open_album),
+    )
+}
+
 fn render_detail_track_range(
     app: &mut AppleMusicApp,
-    prefix: &str,
-    tracks: Arc<[Track]>,
+    prefix: &'static str,
+    tracks: &Arc<[Track]>,
     range: std::ops::Range<usize>,
     show_album_col: bool,
     cx: &mut Context<AppleMusicApp>,
 ) -> Vec<AnyElement> {
-    let now_playing = app.playback.now_playing.clone();
-    let is_playing = app.playback.state.is_playing();
-    let can_add = app.is_authorized;
     let mut rows = Vec::with_capacity(range.len());
-
     for idx in range {
-        let Some(track) = tracks.get(idx) else {
-            continue;
-        };
-        let art_path = if show_album_col {
-            app.artwork_for(track.artwork_url.as_deref(), 128)
-        } else {
-            None
-        };
-        let is_current = now_playing
-            .as_ref()
-            .is_some_and(|np| np.matches_track(track));
-        let next_id = track.effective_play_id().to_string();
-        let later_id = next_id.clone();
-
-        let in_library = track.is_library
-            || track
-                .effective_catalog_id()
-                .is_some_and(|cid| app.library_catalog_song_ids.contains(cid));
-        let add_id = track
-            .effective_catalog_id()
-            .filter(|_| can_add && !in_library)
-            .map(str::to_string);
-
-        let add_cb: Option<ClickCallback> = add_id.map(|cid| {
-            Box::new(cx.listener(move |this, _ev, _window, _cx| {
-                let _ = this.cmd_tx.send(BackendCommand::AddToLibrary {
-                    kind: LibraryItemKind::Songs,
-                    id: cid.clone(),
-                });
-            })) as ClickCallback
-        });
-
-        let tracks_for_play = Arc::clone(&tracks);
-        let tracks_for_art = Arc::clone(&tracks);
-        let tracks_for_alb = Arc::clone(&tracks);
-
-        let open_artist: ClickCallback = Box::new(cx.listener(move |this, _ev, _window, cx| {
-            if let Some(t) = tracks_for_art.get(idx) {
-                this.open_track_artist(t, cx);
-            }
-        }));
-        let open_album: ClickCallback = Box::new(cx.listener(move |this, _ev, _window, cx| {
-            if let Some(t) = tracks_for_alb.get(idx) {
-                this.open_track_album(t, cx);
-            }
-        }));
-
-        rows.push(track_row(
+        rows.push(render_single_track_row(
+            app,
             prefix,
+            Arc::clone(tracks),
             idx,
-            track,
-            art_path,
-            is_current,
-            is_playing,
             show_album_col,
-            in_library,
-            cx.listener(move |this, _ev, _window, _cx| {
-                this.play_track_list(&tracks_for_play, idx, None);
-            }),
-            cx.listener(move |this, _ev, _window, cx| {
-                let _ = this
-                    .cmd_tx
-                    .send(BackendCommand::PlayNext(next_id.clone()));
-                this.set_notification("Playing next", false, cx);
-            }),
-            cx.listener(move |this, _ev, _window, cx| {
-                let _ = this
-                    .cmd_tx
-                    .send(BackendCommand::PlayLater(later_id.clone()));
-                this.set_notification("Added to end of queue", false, cx);
-            }),
-            add_cb,
-            Some(open_artist),
-            Some(open_album),
+            cx,
         ));
     }
-
     rows
-}
-
-fn render_static_track_list(
-    app: &mut AppleMusicApp,
-    prefix: &str,
-    tracks: Arc<[Track]>,
-    show_album_col: bool,
-    cx: &mut Context<AppleMusicApp>,
-) -> AnyElement {
-    let len = tracks.len();
-    let items = render_detail_track_range(app, prefix, tracks, 0..len, show_album_col, cx);
-    div()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .children(items)
-        .into_any_element()
 }
 
 fn render_album_card(
@@ -1848,31 +2414,24 @@ fn render_album_card(
     album: &Album,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
-    render_album_card_dyn(app, prefix, idx, album, cx)
-}
-
-fn render_album_card_dyn(
-    app: &mut AppleMusicApp,
-    prefix: &str,
-    idx: usize,
-    album: &Album,
-    cx: &mut Context<AppleMusicApp>,
-) -> AnyElement {
-    let art_path = app.artwork_for(album.artwork_url.as_deref(), 300);
-    let subtitle = match &album.release_year {
-        Some(year) if !album.artist.is_empty() => format!("{} · {}", album.artist, year),
+    let card_size = app.card_art_size();
+    let art_path = app.artwork_for(album.artwork_url.as_deref(), card_size, DirtyPanes::MAIN);
+    let subtitle: SharedString = match &album.release_year {
+        Some(year) if !album.artist.is_empty() => {
+            SharedString::from(format!("{} · {}", album.artist, year))
+        }
         _ => album.artist.clone(),
     };
-    let aid = album.id.clone();
-    let aid_play = album.id.clone();
-    let aname = album.name.clone();
+    let aid = album.id.to_string();
+    let aid_play = aid.clone();
+    let aname = album.name.to_string();
     let is_lib = album.is_library;
     let on_play: ClickCallback = Box::new(cx.listener(move |this, _ev, _window, _cx| {
         this.play_container(ContainerKind::Album, aid_play.clone(), None);
     }));
 
     media_card(
-        (SharedString::from(prefix.to_string()), idx),
+        (SharedString::new_static(prefix), idx),
         art_path,
         album.name.clone(),
         subtitle,
@@ -1885,31 +2444,31 @@ fn render_album_card_dyn(
 
 fn render_release_card(
     app: &mut AppleMusicApp,
-    prefix: &str,
+    prefix: &'static str,
     idx: usize,
     album: &Album,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
-    let art_path = app.artwork_for(album.artwork_url.as_deref(), 300);
+    let card_size = app.card_art_size();
+    let art_path = app.artwork_for(album.artwork_url.as_deref(), card_size, DirtyPanes::MAIN);
     let date_label = album
         .release_date
         .as_deref()
         .map(format_release_date)
         .filter(|s| !s.is_empty())
         .or_else(|| album.release_year.clone())
-        .unwrap_or_default();
-    let meta = match (date_label.is_empty(), album.is_single) {
-        (false, true) => format!("{date_label} · Single"),
+        .unwrap_or_else(|| SharedString::new_static(""));
+    let meta: SharedString = match (date_label.is_empty(), album.is_single) {
+        (false, true) => SharedString::from(format!("{date_label} · Single")),
         (false, false) => date_label,
-        (true, true) => "Single".to_string(),
-        (true, false) => String::new(),
+        (true, true) => SharedString::new_static("Single"),
+        (true, false) => SharedString::new_static(""),
     };
 
-    let aid = album.id.clone();
-    let aid_play = album.id.clone();
-    let aname = album.name.clone();
+    let aid = album.id.to_string();
+    let aid_play = aid.clone();
+    let aname = album.name.to_string();
     let is_lib = album.is_library;
-    let group_name: SharedString = format!("rel-grp-{prefix}-{idx}").into();
 
     let mut text_col = div()
         .flex()
@@ -1949,7 +2508,7 @@ fn render_release_card(
         .child(artwork_view(art_path, 156.0, 8.0))
         .child(
             div()
-                .id((SharedString::from(format!("{prefix}-play")), idx))
+                .id("rel-play")
                 .absolute()
                 .bottom_2()
                 .right_2()
@@ -1959,7 +2518,7 @@ fn render_release_card(
                 .bg(c(ACCENT))
                 .hover(|s| s.bg(c(ACCENT_HOVER)))
                 .opacity(0.0)
-                .group_hover(group_name.clone(), |s| s.opacity(1.0))
+                .group_hover("release-card", |s| s.opacity(1.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1972,8 +2531,8 @@ fn render_release_card(
         );
 
     div()
-        .id((SharedString::from(prefix.to_string()), idx))
-        .group(group_name)
+        .id((SharedString::new_static(prefix), idx))
+        .group("release-card")
         .w(px(172.))
         .p_2()
         .rounded(px(10.))
@@ -1997,31 +2556,22 @@ fn render_playlist_card(
     pl: &Playlist,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
-    render_playlist_card_dyn(app, prefix, idx, pl, cx)
-}
-
-fn render_playlist_card_dyn(
-    app: &mut AppleMusicApp,
-    prefix: &str,
-    idx: usize,
-    pl: &Playlist,
-    cx: &mut Context<AppleMusicApp>,
-) -> AnyElement {
-    let art_path = app.artwork_for(pl.artwork_url.as_deref(), 300);
+    let card_size = app.card_art_size();
+    let art_path = app.artwork_for(pl.artwork_url.as_deref(), card_size, DirtyPanes::MAIN);
     let subtitle = pl
         .curator
         .clone()
-        .unwrap_or_else(|| "Playlist".to_string());
-    let pid = pl.id.clone();
-    let pid_play = pl.id.clone();
-    let pname = pl.name.clone();
+        .unwrap_or_else(|| SharedString::new_static("Playlist"));
+    let pid = pl.id.to_string();
+    let pid_play = pid.clone();
+    let pname = pl.name.to_string();
     let is_lib = pl.is_library;
     let on_play: ClickCallback = Box::new(cx.listener(move |this, _ev, _window, _cx| {
         this.play_container(ContainerKind::Playlist, pid_play.clone(), None);
     }));
 
     media_card(
-        (SharedString::from(prefix.to_string()), idx),
+        (SharedString::new_static(prefix), idx),
         art_path,
         pl.name.clone(),
         subtitle,
@@ -2034,7 +2584,7 @@ fn render_playlist_card_dyn(
 
 fn sort_pill_btn(
     id: (&'static str, usize),
-    label: String,
+    label: SharedString,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -2077,10 +2627,6 @@ fn search_error_banner(err: &str) -> AnyElement {
 }
 
 fn section_block(title: &'static str, body: impl IntoElement) -> impl IntoElement {
-    section_block_owned(title.to_string(), body)
-}
-
-fn section_block_owned(title: String, body: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
         .flex_col()

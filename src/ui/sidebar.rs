@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, rgba,
+    StatefulInteractiveElement, Styled, div, px, rgba, uniform_list,
 };
 
 use crate::model::{BackendCommand, EngineStatus};
@@ -11,22 +11,22 @@ use crate::ui::theme::{
     ACCENT, ACCENT_SOFT, BG_ELEVATED, BG_SIDEBAR, BG_SURFACE, BG_SURFACE_HOVER, BORDER,
     STATUS_ERROR, STATUS_READY, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
-use crate::ui::{AppleMusicApp, DetailKey, FocusedInput, NavRoute};
+use crate::ui::{AppleMusicApp, DetailKey, DirtyPanes, FocusedInput, NavRoute};
 
 pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> AnyElement {
     let search_focused = app.focused_input == FocusedInput::CatalogSearch;
     let query_empty = app.search_query.is_empty();
     let search_selected = search_focused && app.select_all_active && !query_empty;
-    let search_display = if query_empty {
+    let search_display: SharedString = if query_empty {
         if search_focused {
-            "Type to search…".to_string()
+            SharedString::new_static("Type to search…")
         } else {
-            "Search Apple Music…".to_string()
+            SharedString::new_static("Search Apple Music…")
         }
     } else if search_focused && !search_selected {
-        format!("{}|", app.search_query)
+        SharedString::from(format!("{}|", app.search_query))
     } else {
-        app.search_query.clone()
+        SharedString::from(app.search_query.clone())
     };
 
     let search_box = div()
@@ -46,10 +46,16 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
         .gap_2()
         .cursor_pointer()
         .on_click(cx.listener(|this, _ev, window, cx| {
+            let was_filter = this.focused_input == FocusedInput::LibraryFilter;
             this.focused_input = FocusedInput::CatalogSearch;
             this.select_all_active = false;
             window.focus(&this.focus_handle, cx);
-            cx.notify();
+            let mask = if was_filter {
+                DirtyPanes::SIDEBAR | DirtyPanes::MAIN
+            } else {
+                DirtyPanes::SIDEBAR
+            };
+            this.notify_panes(mask, cx);
         }))
         .child(icon(Icon::Search, 14.0, c(TEXT_MUTED)))
         .child(
@@ -98,7 +104,12 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
                         this.select_all_active = false;
                         this.focused_input = FocusedInput::CatalogSearch;
                         window.focus(&this.focus_handle, cx);
-                        cx.notify();
+                        let mask = if this.active_route == NavRoute::Search {
+                            DirtyPanes::SIDEBAR | DirtyPanes::MAIN
+                        } else {
+                            DirtyPanes::SIDEBAR
+                        };
+                        this.notify_panes(mask, cx);
                     }))
                     .child(icon(Icon::X, 13.0, c(TEXT_MUTED))),
             )
@@ -136,71 +147,107 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
             .child(label)
     };
 
-    let active_playlist_id = match &app.active_route {
-        NavRoute::Detail(DetailKey::Playlist { id, .. }) => Some(id.as_str()),
-        _ => None,
+    let playlists_len = app.library_playlists.len();
+    let playlists_header = if playlists_len == 0 {
+        SharedString::new_static("PLAYLISTS")
+    } else {
+        SharedString::from(format!("PLAYLISTS · {playlists_len}"))
     };
 
-    let mut playlists_col = div().flex().flex_col().gap_0p5();
-    if app.library_playlists.is_empty() {
-        playlists_col = playlists_col.child(
-            div()
-                .px_2p5()
-                .py_1()
-                .text_size(px(12.))
-                .text_color(c(TEXT_MUTED))
-                .child(if app.is_authorized {
-                    "No playlists loaded"
-                } else {
-                    "Sign in to sync playlists"
-                }),
-        );
+    let playlists_body: AnyElement = if playlists_len == 0 {
+        div()
+            .px_2p5()
+            .py_1()
+            .text_size(px(12.))
+            .text_color(c(TEXT_MUTED))
+            .child(if app.is_authorized {
+                "No playlists loaded"
+            } else {
+                "Sign in to sync playlists"
+            })
+            .into_any_element()
     } else {
-        for (idx, pl) in app.library_playlists.iter().enumerate() {
-            let active = active_playlist_id == Some(pl.id.as_str());
-            let art_path = app.artwork_for(pl.artwork_url.as_deref(), 80);
-            playlists_col = playlists_col.child(
-                div()
-                    .id(("sidebar-pl", idx))
-                    .h(px(30.))
-                    .px_2p5()
-                    .rounded(px(7.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .bg(if active {
-                        c(ACCENT_SOFT)
-                    } else {
-                        rgba(0)
-                    })
-                    .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
-                    .text_size(px(13.))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        c(ACCENT)
-                    } else {
-                        c(TEXT_SECONDARY)
-                    })
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        if let Some(pl) = this.library_playlists.get(idx).cloned() {
-                            this.open_playlist(pl.id, pl.is_library, pl.name, cx);
+        div()
+            .flex_1()
+            .min_h_0()
+            .child(
+                uniform_list(
+                    "sidebar-playlists-list",
+                    playlists_len,
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        let thumb_size = this.thumb_art_size();
+                        let active_playlist_id = match &this.active_route {
+                            NavRoute::Detail(DetailKey::Playlist { id, .. }) => Some(id.as_str()),
+                            _ => None,
+                        };
+                        let mut rows = Vec::with_capacity(range.len());
+
+                        for idx in range {
+                            let Some(pl) = this.library_playlists.get(idx) else {
+                                continue;
+                            };
+                            let active = active_playlist_id == Some(pl.id.as_str());
+                            let art_path = this.artwork_for(
+                                pl.artwork_url.as_deref(),
+                                thumb_size,
+                                DirtyPanes::SIDEBAR,
+                            );
+                            let name = pl.name.clone();
+
+                            rows.push(
+                                div()
+                                    .id(("sidebar-pl", idx))
+                                    .w_full()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .rounded(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        c(ACCENT_SOFT)
+                                    } else {
+                                        rgba(0)
+                                    })
+                                    .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
+                                    .text_size(px(13.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        c(ACCENT)
+                                    } else {
+                                        c(TEXT_SECONDARY)
+                                    })
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        if let Some(pl) = this.library_playlists.get(idx) {
+                                            let id = pl.id.to_string();
+                                            let is_lib = pl.is_library;
+                                            let title = pl.name.to_string();
+                                            this.open_playlist(id, is_lib, title, cx);
+                                        }
+                                    }))
+                                    .child(artwork_view(art_path, 20.0, 4.0))
+                                    .child(div().flex_1().min_w_0().truncate().child(name))
+                                    .into_any_element(),
+                            );
                         }
-                    }))
-                    .child(artwork_view(art_path, 20.0, 4.0))
-                    .child(div().flex_1().min_w_0().truncate().child(pl.name.clone())),
-            );
-        }
-    }
+                        rows
+                    }),
+                )
+                .size_full()
+                .track_scroll(&app.playlists_scroll_handle),
+            )
+            .into_any_element()
+    };
 
     let (dot_color, status_text): (u32, SharedString) = match &app.engine_status {
-        EngineStatus::Starting => (STATUS_WARN, SharedString::from("Starting engine…")),
+        EngineStatus::Starting => (STATUS_WARN, SharedString::new_static("Starting engine…")),
         EngineStatus::Ready => (STATUS_READY, app.connected_label.clone()),
-        EngineStatus::SigningIn => (STATUS_WARN, SharedString::from("Signing in…")),
+        EngineStatus::SigningIn => (STATUS_WARN, SharedString::new_static("Signing in…")),
         EngineStatus::Error(err) => (
             STATUS_ERROR,
             SharedString::from(format!("Engine error: {err}")),
@@ -271,9 +318,7 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
     };
 
     div()
-        .w(px(236.))
-        .flex_none()
-        .h_full()
+        .size_full()
         .bg(c(BG_SIDEBAR))
         .border_r_1()
         .border_color(c(BORDER))
@@ -284,19 +329,15 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
         .child(search_box)
         .child(
             div()
-                .flex_1()
-                .min_h_0()
-                .id("sidebar-scroll")
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap_3()
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(section_label("DISCOVER"))
+                        .child(section_label(SharedString::new_static("DISCOVER")))
                         .child(nav_item(
                             "nav-home",
                             Icon::Home,
@@ -331,7 +372,7 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(section_label("LIBRARY"))
+                        .child(section_label(SharedString::new_static("LIBRARY")))
                         .child(nav_item(
                             "nav-songs",
                             Icon::Music2,
@@ -353,22 +394,17 @@ pub fn render_sidebar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) 
                             NavRoute::LibraryArtists,
                             app.active_route == NavRoute::LibraryArtists,
                         )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(section_label(if app.library_playlists.is_empty() {
-                            SharedString::from("PLAYLISTS")
-                        } else {
-                            SharedString::from(format!(
-                                "PLAYLISTS · {}",
-                                app.library_playlists.len()
-                            ))
-                        }))
-                        .child(playlists_col),
                 ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_label(playlists_header))
+                .child(playlists_body),
         )
         .child(
             div()

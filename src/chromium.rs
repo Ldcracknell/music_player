@@ -112,7 +112,7 @@ pub fn ensure_widevine_in_profile(profile_dir: &Path) -> Result<()> {
 
 /// Cleans up a stale Chromium `SingletonLock` if dead, or terminates an orphaned headless worker
 /// pinned to this exact isolated profile directory.
-pub fn cleanup_stale_singleton_lock(profile_dir: &Path) {
+pub async fn cleanup_stale_singleton_lock(profile_dir: &Path) {
     let lock_path = profile_dir.join("SingletonLock");
     let Ok(target) = fs::read_link(&lock_path) else {
         return;
@@ -144,7 +144,7 @@ pub fn cleanup_stale_singleton_lock(profile_dir: &Path) {
             libc::kill(-pid, libc::SIGTERM);
         }
         for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let rc2 = unsafe { libc::kill(pid, 0) };
             let still_alive = rc2 == 0
                 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
@@ -197,19 +197,33 @@ pub struct ChromiumProcess {
 }
 
 impl ChromiumProcess {
-    pub fn spawn_headless(profile_dir: &Path, port: u16) -> Result<Self> {
+    pub async fn spawn_headless(profile_dir: &Path, port: u16) -> Result<Self> {
         ensure_widevine_in_profile(profile_dir)?;
-        cleanup_stale_singleton_lock(profile_dir);
+        cleanup_stale_singleton_lock(profile_dir).await;
         let bin = find_chromium_binary()?;
+
+        let log_stderr = tracing::enabled!(target: "chromium_stderr", tracing::Level::DEBUG);
 
         let mut cmd = Command::new(&bin);
         cmd.arg("--headless=new")
+            .arg("--app=data:text/html,")
+            .arg("--disable-component-extensions-with-background-pages")
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg(format!("--remote-debugging-port={port}"))
             .arg(format!("--user-agent={CHROMIUM_USER_AGENT}"))
             .arg("--autoplay-policy=no-user-gesture-required")
             .arg("--disable-gpu")
             .arg("--window-size=1,1")
+            .arg("--force-device-scale-factor=1")
+            .arg("--renderer-process-limit=1")
+            .arg("--blink-settings=imagesEnabled=false")
+            .arg("--disable-remote-fonts")
+            .arg("--disable-spell-checking")
+            .arg("--disable-notifications")
+            .arg("--disable-speech-api")
+            .arg("--disable-speech-synthesis-api")
+            // Note: keep site isolation enabled (--app=data:text/html, + --disable-site-isolation-trials
+            // and --host-resolver-rules for xp.apple.com stall MSE segment fetches after license acquisition).
             .arg("--disable-background-networking")
             .arg("--disable-component-update")
             .arg("--disable-default-apps")
@@ -220,22 +234,27 @@ impl ChromiumProcess {
             .arg("--disable-translate")
             .arg("--metrics-recording-only")
             .arg("--no-pings")
+            .arg("--log-level=3")
             .arg("--password-store=basic")
             .arg("--use-mock-keychain")
-            .arg("--disk-cache-size=16777216")
-            .arg("--media-cache-size=33554432")
+            .arg("--disk-cache-size=8388608")
+            .arg("--media-cache-size=16777216")
+            .arg("--js-flags=--max-old-space-size=128 --memory-reducer")
             .arg("--disable-background-timer-throttling")
             .arg("--disable-renderer-backgrounding")
             .arg("--disable-backgrounding-occluded-windows")
-            .arg("--disable-features=HardwareMediaKeyHandling,MediaSessionService,MediaRouter,Translate,BackForwardCache,OptimizationHints,PaintHolding")
+            .arg("--disable-features=HardwareMediaKeyHandling,MediaSessionService,MediaRouter,Translate,BackForwardCache,OptimizationHints,PaintHolding,SpareRendererForSitePerProcess,Prerender2,InterestFeedContentSuggestions,AutofillServerCommunication,CertificateTransparencyComponentUpdater,WebUIOmniboxPopup")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-extensions")
             .arg("--disable-sync")
-            .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(if log_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
 
         unsafe {
             cmd.pre_exec(|| {
@@ -249,7 +268,7 @@ impl ChromiumProcess {
             .spawn()
             .with_context(|| format!("spawn headless Chromium ({})", bin.display()))?;
         let pid = child.id();
-        if let Some(stderr) = child.stderr.take() {
+        if log_stderr && let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut lines = BufReader::new(stderr).lines();
@@ -262,10 +281,13 @@ impl ChromiumProcess {
         Ok(Self { child, pid })
     }
 
-    pub fn spawn_signin_window(profile_dir: &Path, port: u16) -> Result<Self> {
+    pub async fn spawn_signin_window(profile_dir: &Path, port: u16) -> Result<Self> {
         ensure_widevine_in_profile(profile_dir)?;
-        cleanup_stale_singleton_lock(profile_dir);
+        cleanup_stale_singleton_lock(profile_dir).await;
         let bin = find_chromium_binary()?;
+
+        let log_stderr =
+            tracing::enabled!(target: "chromium_signin_stderr", tracing::Level::DEBUG);
 
         let mut cmd = Command::new(&bin);
         cmd.arg("--app=https://music.apple.com")
@@ -277,7 +299,11 @@ impl ChromiumProcess {
             .arg("--no-default-browser-check")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(if log_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
 
         unsafe {
             cmd.pre_exec(|| {
@@ -291,7 +317,7 @@ impl ChromiumProcess {
             .spawn()
             .with_context(|| format!("spawn sign-in Chromium window ({})", bin.display()))?;
         let pid = child.id();
-        if let Some(stderr) = child.stderr.take() {
+        if log_stderr && let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut lines = BufReader::new(stderr).lines();

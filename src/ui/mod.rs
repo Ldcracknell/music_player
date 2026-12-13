@@ -9,17 +9,17 @@ pub mod views;
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, NavigationDirection, ParentElement,
-    Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, Styled, Task,
-    UniformListScrollHandle, Window, div, px,
+    App, AppContext, Bounds, ClipboardItem, Context, Empty, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    NavigationDirection, ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy,
+    SharedString, Styled, Task, UniformListScrollHandle, WeakEntity, Window, div, px,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -27,14 +27,112 @@ use crate::backend::BackendHandle;
 use crate::model::{
     Album, Artist, BackendCommand, BackendEvent, ChartsFeed, ContainerKind, DetailContent,
     EngineStatus, HomeFeed, NewReleasesFeed, PlaybackSnapshot, Playlist, SearchResults, Track,
-    TrackLyrics, artwork_cache_key_u64, compare_albums_by_release_desc, compute_queue_selection,
+    TrackLyrics, active_lyric_index, artwork_cache_key_u64, compare_albums_by_release_desc,
+    compute_queue_selection, effective_artwork_bucket,
 };
 use crate::ui::image_cache::LruImageCache;
-use crate::ui::player_bar::render_player_bar;
-use crate::ui::right_panel::render_right_panel;
-use crate::ui::sidebar::render_sidebar;
 use crate::ui::theme::{BG_WINDOW, TEXT_PRIMARY, c};
-use crate::ui::views::render_main_area;
+
+const MAX_DETAILS_CACHE_ENTRIES: usize = 24;
+const MAX_LYRICS_CACHE_ENTRIES: usize = 32;
+const MAX_ARTWORK_PATH_ENTRIES: usize = 2048;
+
+pub struct DirtyPanes;
+
+impl DirtyPanes {
+    pub const SIDEBAR: u8 = 1 << 0;
+    pub const MAIN: u8 = 1 << 1;
+    pub const RIGHT_PANEL: u8 = 1 << 2;
+    pub const PLAYER_BAR: u8 = 1 << 3;
+    pub const ROOT: u8 = 1 << 4;
+    pub const ALL: u8 =
+        Self::SIDEBAR | Self::MAIN | Self::RIGHT_PANEL | Self::PLAYER_BAR | Self::ROOT;
+}
+
+pub struct SidebarView {
+    app: WeakEntity<AppleMusicApp>,
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_ent) = self.app.upgrade() else {
+            return Empty.into_any_element();
+        };
+        app_ent.update(cx, |app, app_cx| {
+            crate::ui::sidebar::render_sidebar(app, app_cx)
+        })
+    }
+}
+
+pub struct MainAreaView {
+    app: WeakEntity<AppleMusicApp>,
+    feed_cache: crate::ui::views::FeedListCache,
+}
+
+impl Render for MainAreaView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_ent) = self.app.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let viewport_w = window.viewport_size().width;
+        let feed_cache = &mut self.feed_cache;
+        app_ent.update(cx, |app, app_cx| {
+            let panel_w = if app.right_panel.is_some() {
+                px(320.)
+            } else {
+                px(0.)
+            };
+            let main_width = (viewport_w - px(236.) - panel_w).max(px(260.));
+            crate::ui::views::render_main_area(app, feed_cache, main_width, app_cx)
+        })
+    }
+}
+
+pub struct RightPanelView {
+    app: WeakEntity<AppleMusicApp>,
+    pub last_lyric_scroll: Option<(SharedString, Option<usize>)>,
+}
+
+impl Render for RightPanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_ent) = self.app.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let last_lyric_scroll = &mut self.last_lyric_scroll;
+        app_ent.update(cx, |app, app_cx| {
+            let Some(mode) = app.right_panel else {
+                return Empty.into_any_element();
+            };
+            crate::ui::right_panel::render_right_panel(
+                app,
+                mode,
+                last_lyric_scroll,
+                window,
+                app_cx,
+            )
+        })
+    }
+}
+
+pub struct PlayerBarView {
+    app: WeakEntity<AppleMusicApp>,
+}
+
+impl Render for PlayerBarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_ent) = self.app.upgrade() else {
+            return Empty.into_any_element();
+        };
+        app_ent.update(cx, |app, app_cx| {
+            crate::ui::player_bar::render_player_bar(app, app_cx)
+        })
+    }
+}
+
+struct ArtworkRequestEntry {
+    failed_at: Option<Instant>,
+    panes: u8,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailKey {
@@ -125,6 +223,12 @@ pub enum AlbumSortField {
 pub struct AppleMusicApp {
     pub focus_handle: FocusHandle,
     pub image_cache: Entity<LruImageCache>,
+    pub sidebar_view: Entity<SidebarView>,
+    pub main_area_view: Entity<MainAreaView>,
+    pub right_panel_view: Entity<RightPanelView>,
+    pub player_bar_view: Entity<PlayerBarView>,
+    pub scale_factor: f32,
+
     pub cmd_tx: UnboundedSender<BackendCommand>,
     pub engine_status: EngineStatus,
     pub is_authorized: bool,
@@ -136,33 +240,42 @@ pub struct AppleMusicApp {
     pub seek_grace_until: Option<Instant>,
 
     pub home: Arc<HomeFeed>,
+    pub home_rev: u64,
     pub new_releases: Arc<NewReleasesFeed>,
+    pub new_releases_rev: u64,
     pub charts: Arc<ChartsFeed>,
-    pub guest_recent_albums: Arc<[Album]>,
+    pub charts_rev: u64,
+    pub guest_recent_album_indices: Vec<usize>,
     pub search_results: Option<Arc<SearchResults>>,
     pub search_error: Option<String>,
     pub search_loading: bool,
+    pub search_rev: u64,
     pub recent_searches: Vec<String>,
+    pub recent_searches_rev: u64,
 
-    pub library_songs: Vec<Track>,
-    pub library_albums: Vec<Album>,
-    pub library_artists: Vec<Artist>,
-    pub library_playlists: Vec<Playlist>,
-    song_haystacks: Vec<String>,
-    album_haystacks: Vec<String>,
-    artist_haystacks: Vec<String>,
-    pub library_catalog_song_ids: HashSet<String>,
-    pub library_catalog_album_ids: HashSet<String>,
+    pub library_songs: Arc<[Track]>,
+    pub library_albums: Arc<[Album]>,
+    pub library_artists: Arc<[Artist]>,
+    pub library_playlists: Arc<[Playlist]>,
+    pub library_catalog_song_ids: HashSet<SharedString>,
+    pub library_catalog_album_ids: HashSet<SharedString>,
     pub filtered_song_indices: Vec<usize>,
     pub filtered_album_indices: Vec<usize>,
     pub filtered_artist_indices: Vec<usize>,
+    songs_filter_dirty: bool,
+    albums_filter_dirty: bool,
+    artists_filter_dirty: bool,
     pub song_sort: (SongSortField, bool),
     pub album_sort: (AlbumSortField, bool),
 
     pub details_cache: HashMap<String, Arc<DetailContent>>,
-    pub lyrics_by_track: HashMap<String, Arc<TrackLyrics>>,
+    details_order: VecDeque<String>,
+    pub detail_rev: u64,
+    pub lyrics_by_track: HashMap<SharedString, Arc<TrackLyrics>>,
+    lyrics_order: VecDeque<SharedString>,
     pub artwork_paths: HashMap<(u64, u32), Arc<Path>>,
-    artwork_requested: RefCell<HashMap<(u64, u32), Option<Instant>>>,
+    artwork_order: VecDeque<(u64, u32)>,
+    artwork_requested: RefCell<HashMap<(u64, u32), ArtworkRequestEntry>>,
 
     pub nav_stack: Vec<NavRoute>,
     pub forward_stack: Vec<NavRoute>,
@@ -176,8 +289,10 @@ pub struct AppleMusicApp {
     pub show_remaining_time: bool,
     pub notification: Option<(String, bool, Instant)>,
     pub last_window_title: String,
-    pub last_lyric_scroll: Option<(String, Option<usize>)>,
+    pub title_dirty: bool,
+    last_notified_lyric: Option<(SharedString, Option<usize>)>,
 
+    pub playlists_scroll_handle: UniformListScrollHandle,
     pub songs_scroll_handle: UniformListScrollHandle,
     pub albums_scroll_handle: UniformListScrollHandle,
     pub artists_scroll_handle: UniformListScrollHandle,
@@ -190,7 +305,8 @@ pub struct AppleMusicApp {
     pub seek_drag_secs: Option<f64>,
     pub last_sent_volume: f64,
 
-    _tasks: Vec<Task<()>>,
+    tick_task: Option<Task<()>>,
+    _event_task: Task<()>,
 }
 
 impl Focusable for AppleMusicApp {
@@ -203,8 +319,19 @@ impl AppleMusicApp {
     pub fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let image_cache = LruImageCache::new(cx);
-        let event_rx = backend.event_rx;
+        let weak = cx.weak_entity();
+        let sidebar_view = cx.new(|_| SidebarView { app: weak.clone() });
+        let main_area_view = cx.new(|_| MainAreaView {
+            app: weak.clone(),
+            feed_cache: crate::ui::views::FeedListCache::default(),
+        });
+        let right_panel_view = cx.new(|_| RightPanelView {
+            app: weak.clone(),
+            last_lyric_scroll: None,
+        });
+        let player_bar_view = cx.new(|_| PlayerBarView { app: weak });
 
+        let event_rx = backend.event_rx;
         let event_task = cx.spawn(async move |this, cx| {
             while let Ok(first) = event_rx.recv().await {
                 let mut batch = vec![first];
@@ -215,45 +342,14 @@ impl AppleMusicApp {
                     }
                 }
                 let updated = this.update(cx, |app, cx| {
+                    let mut mask = 0u8;
                     for ev in batch {
-                        app.handle_backend_event(ev, cx);
+                        mask |= app.handle_backend_event(ev, cx);
                     }
-                    cx.notify();
+                    app.sync_tick_task(cx);
+                    app.notify_panes(mask, cx);
                 });
                 if updated.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let tick_task = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                let res = this.update(cx, |app, cx| {
-                    let mut should_notify = false;
-                    if app.playback.state.is_playing()
-                        && app.last_time_sync.elapsed() >= Duration::from_millis(220)
-                    {
-                        should_notify = true;
-                    }
-                    if let Some((_, is_err, set_at)) = &app.notification {
-                        let ttl = if *is_err {
-                            Duration::from_secs(7)
-                        } else {
-                            Duration::from_secs(4)
-                        };
-                        if set_at.elapsed() >= ttl {
-                            app.notification = None;
-                            should_notify = true;
-                        }
-                    }
-                    if should_notify {
-                        cx.notify();
-                    }
-                });
-                if res.is_err() {
                     break;
                 }
             }
@@ -262,6 +358,11 @@ impl AppleMusicApp {
         Self {
             focus_handle,
             image_cache,
+            sidebar_view,
+            main_area_view,
+            right_panel_view,
+            player_bar_view,
+            scale_factor: 1.0,
             cmd_tx: backend.cmd_tx,
             engine_status: EngineStatus::Starting,
             is_authorized: false,
@@ -272,30 +373,39 @@ impl AppleMusicApp {
             last_time_sync: Instant::now(),
             seek_grace_until: None,
             home: Arc::new(HomeFeed::default()),
+            home_rev: 0,
             new_releases: Arc::new(NewReleasesFeed::default()),
+            new_releases_rev: 0,
             charts: Arc::new(ChartsFeed::default()),
-            guest_recent_albums: Arc::from([]),
+            charts_rev: 0,
+            guest_recent_album_indices: Vec::new(),
             search_results: None,
             search_error: None,
             search_loading: false,
+            search_rev: 0,
             recent_searches: Vec::new(),
-            library_songs: Vec::new(),
-            library_albums: Vec::new(),
-            library_artists: Vec::new(),
-            library_playlists: Vec::new(),
-            song_haystacks: Vec::new(),
-            album_haystacks: Vec::new(),
-            artist_haystacks: Vec::new(),
+            recent_searches_rev: 0,
+            library_songs: Arc::from([]),
+            library_albums: Arc::from([]),
+            library_artists: Arc::from([]),
+            library_playlists: Arc::from([]),
             library_catalog_song_ids: HashSet::new(),
             library_catalog_album_ids: HashSet::new(),
             filtered_song_indices: Vec::new(),
             filtered_album_indices: Vec::new(),
             filtered_artist_indices: Vec::new(),
+            songs_filter_dirty: true,
+            albums_filter_dirty: true,
+            artists_filter_dirty: true,
             song_sort: (SongSortField::Default, true),
             album_sort: (AlbumSortField::Default, true),
             details_cache: HashMap::new(),
+            details_order: VecDeque::new(),
+            detail_rev: 0,
             lyrics_by_track: HashMap::new(),
+            lyrics_order: VecDeque::new(),
             artwork_paths: HashMap::new(),
+            artwork_order: VecDeque::new(),
             artwork_requested: RefCell::new(HashMap::new()),
             nav_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -309,7 +419,9 @@ impl AppleMusicApp {
             show_remaining_time: false,
             notification: None,
             last_window_title: "Apple Music".to_string(),
-            last_lyric_scroll: None,
+            title_dirty: false,
+            last_notified_lyric: None,
+            playlists_scroll_handle: UniformListScrollHandle::default(),
             songs_scroll_handle: UniformListScrollHandle::default(),
             albums_scroll_handle: UniformListScrollHandle::default(),
             artists_scroll_handle: UniformListScrollHandle::default(),
@@ -321,8 +433,111 @@ impl AppleMusicApp {
             active_drag: ActiveDrag::None,
             seek_drag_secs: None,
             last_sent_volume: 0.75,
-            _tasks: vec![event_task, tick_task],
+            tick_task: None,
+            _event_task: event_task,
         }
+    }
+
+    pub fn thumb_art_size(&self) -> u32 {
+        if self.scale_factor > 1.25 { 128 } else { 96 }
+    }
+
+    pub fn card_art_size(&self) -> u32 {
+        if self.scale_factor > 1.25 { 300 } else { 200 }
+    }
+
+    pub fn notify_panes(&self, mask: u8, cx: &mut Context<Self>) {
+        if mask & DirtyPanes::SIDEBAR != 0 {
+            self.sidebar_view.update(cx, |_, view_cx| view_cx.notify());
+        }
+        if mask & DirtyPanes::MAIN != 0 {
+            self.main_area_view.update(cx, |_, view_cx| view_cx.notify());
+        }
+        if (mask & DirtyPanes::RIGHT_PANEL != 0) && self.right_panel.is_some() {
+            self.right_panel_view
+                .update(cx, |_, view_cx| view_cx.notify());
+        }
+        if mask & DirtyPanes::PLAYER_BAR != 0 {
+            self.player_bar_view
+                .update(cx, |_, view_cx| view_cx.notify());
+        }
+        if mask & DirtyPanes::ROOT != 0 {
+            cx.notify();
+        }
+    }
+
+    fn sync_tick_task(&mut self, cx: &mut Context<Self>) {
+        let needed = self.playback.state.is_playing() || self.notification.is_some();
+        if needed && self.tick_task.is_none() {
+            self.tick_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let keep = this.update(cx, |app, cx| app.on_tick(cx));
+                    match keep {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = this.update(cx, |app, _| {
+                                app.tick_task = None;
+                            });
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        } else if !needed {
+            self.tick_task = None;
+        }
+    }
+
+    fn on_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut mask = 0u8;
+        if self.playback.state.is_playing()
+            && self.last_time_sync.elapsed() >= Duration::from_millis(220)
+        {
+            mask |= DirtyPanes::PLAYER_BAR;
+            if self.right_panel == Some(RightPanelMode::Lyrics)
+                && self.check_active_lyric_changed()
+            {
+                mask |= DirtyPanes::RIGHT_PANEL;
+            }
+        }
+        if let Some((_, is_err, set_at)) = &self.notification {
+            let ttl = if *is_err {
+                Duration::from_secs(7)
+            } else {
+                Duration::from_secs(4)
+            };
+            if set_at.elapsed() >= ttl {
+                self.notification = None;
+                mask |= DirtyPanes::MAIN;
+            }
+        }
+        if mask != 0 {
+            self.notify_panes(mask, cx);
+        }
+        self.playback.state.is_playing() || self.notification.is_some()
+    }
+
+    fn check_active_lyric_changed(&mut self) -> bool {
+        let Some(track) = &self.playback.now_playing else {
+            return false;
+        };
+        let key = track.effective_play_id();
+        let Some(lyrics) = self.lyrics_by_track.get(key) else {
+            return false;
+        };
+        let active = active_lyric_index(&lyrics.lines, lyrics.is_synced, self.current_playback_secs());
+        let changed = self
+            .last_notified_lyric
+            .as_ref()
+            .is_none_or(|(k, prev)| k.as_str() != key || *prev != active);
+        if changed {
+            self.last_notified_lyric = Some((SharedString::from(key), active));
+        }
+        changed
     }
 
     fn update_connected_label(&mut self) {
@@ -342,7 +557,9 @@ impl AppleMusicApp {
     }
 
     fn persist_ui_prefs(&self) {
-        let route_key = route_to_pref_str(&self.active_route).unwrap_or("home").to_string();
+        let route_key = route_to_pref_str(&self.active_route)
+            .unwrap_or("home")
+            .to_string();
         let panel_key = match self.right_panel {
             Some(RightPanelMode::Queue) => "queue",
             Some(RightPanelMode::Lyrics) => "lyrics",
@@ -355,11 +572,12 @@ impl AppleMusicApp {
         });
     }
 
-    fn handle_backend_event(&mut self, ev: BackendEvent, cx: &mut Context<Self>) {
+    fn handle_backend_event(&mut self, ev: BackendEvent, _cx: &mut Context<Self>) -> u8 {
         match ev {
             BackendEvent::EngineStatus(status) => {
                 self.engine_status = status;
                 self.update_connected_label();
+                DirtyPanes::SIDEBAR
             }
             BackendEvent::AuthChanged {
                 is_authorized,
@@ -370,6 +588,10 @@ impl AppleMusicApp {
                 self.storefront_id = storefront_id;
                 self.preview_only = preview_only;
                 self.update_connected_label();
+                DirtyPanes::SIDEBAR
+                    | DirtyPanes::MAIN
+                    | DirtyPanes::RIGHT_PANEL
+                    | DirtyPanes::PLAYER_BAR
             }
             BackendEvent::PreferencesLoaded(prefs) => {
                 if let Some(v) = prefs.volume {
@@ -409,6 +631,7 @@ impl AppleMusicApp {
                     };
                 }
                 self.update_connected_label();
+                DirtyPanes::ALL
             }
             BackendEvent::PlaybackUpdated(mut snap) => {
                 if self.active_drag == ActiveDrag::Volume {
@@ -416,8 +639,25 @@ impl AppleMusicApp {
                 } else if snap.volume > 0.01 {
                     self.saved_unmuted_volume = snap.volume;
                 }
+                let track_changed = self.playback.now_playing.as_ref().map(|t| t.effective_play_id())
+                    != snap.now_playing.as_ref().map(|t| t.effective_play_id());
+                let title_or_artist_changed = self
+                    .playback
+                    .now_playing
+                    .as_ref()
+                    .map(|t| (&t.title, &t.artist))
+                    != snap.now_playing.as_ref().map(|t| (&t.title, &t.artist));
+                if title_or_artist_changed {
+                    self.title_dirty = true;
+                }
                 self.playback = snap;
                 self.last_time_sync = Instant::now();
+                let mut mask = DirtyPanes::PLAYER_BAR | DirtyPanes::RIGHT_PANEL;
+                if track_changed {
+                    self.last_notified_lyric = None;
+                    mask |= DirtyPanes::MAIN;
+                }
+                mask
             }
             BackendEvent::PlaybackTimeUpdated {
                 current_time_secs,
@@ -427,7 +667,7 @@ impl AppleMusicApp {
                     && Instant::now() < until
                     && (current_time_secs - self.current_playback_secs()).abs() > 1.5
                 {
-                    return;
+                    return 0;
                 }
                 self.seek_grace_until = None;
                 self.playback.current_time_secs = current_time_secs;
@@ -435,6 +675,13 @@ impl AppleMusicApp {
                     self.playback.duration_secs = duration_secs;
                 }
                 self.last_time_sync = Instant::now();
+                let mut mask = DirtyPanes::PLAYER_BAR;
+                if self.right_panel == Some(RightPanelMode::Lyrics)
+                    && self.check_active_lyric_changed()
+                {
+                    mask |= DirtyPanes::RIGHT_PANEL;
+                }
+                mask
             }
             BackendEvent::PlaybackVolumeUpdated(vol) => {
                 if self.active_drag != ActiveDrag::Volume {
@@ -442,133 +689,259 @@ impl AppleMusicApp {
                     if vol > 0.01 {
                         self.saved_unmuted_volume = vol;
                     }
+                    DirtyPanes::PLAYER_BAR
+                } else {
+                    0
                 }
             }
             BackendEvent::HomeLoaded(home) => {
-                self.home = Arc::new(home);
+                self.home = home;
+                self.home_rev = self.home_rev.wrapping_add(1);
+                if self.active_route == NavRoute::Home {
+                    DirtyPanes::MAIN
+                } else {
+                    0
+                }
             }
             BackendEvent::NewReleasesLoaded(feed) => {
-                self.new_releases = Arc::new(feed);
+                self.new_releases = feed;
+                self.new_releases_rev = self.new_releases_rev.wrapping_add(1);
+                if self.active_route == NavRoute::NewReleases {
+                    DirtyPanes::MAIN
+                } else {
+                    0
+                }
             }
             BackendEvent::ChartsLoaded(charts) => {
-                let mut sorted_albums = charts.albums.clone();
-                sorted_albums.sort_by(compare_albums_by_release_desc);
-                self.guest_recent_albums = Arc::from(sorted_albums);
-                self.charts = Arc::new(charts);
+                let mut indices: Vec<usize> = (0..charts.albums.len()).collect();
+                indices.sort_by(|&a, &b| {
+                    compare_albums_by_release_desc(&charts.albums[a], &charts.albums[b])
+                });
+                self.guest_recent_album_indices = indices;
+                self.charts = charts;
+                self.charts_rev = self.charts_rev.wrapping_add(1);
+                if matches!(
+                    self.active_route,
+                    NavRoute::Home | NavRoute::NewReleases | NavRoute::Charts
+                ) {
+                    DirtyPanes::MAIN
+                } else {
+                    0
+                }
             }
             BackendEvent::SearchCompleted(res) => {
                 self.search_loading = false;
                 self.search_error = None;
-                self.search_results = Some(Arc::new(res));
+                self.search_results = Some(res);
+                self.search_rev = self.search_rev.wrapping_add(1);
+                DirtyPanes::SIDEBAR | DirtyPanes::MAIN
             }
             BackendEvent::SearchFailed(err) => {
                 self.search_loading = false;
                 self.search_error = Some(err);
+                self.search_rev = self.search_rev.wrapping_add(1);
+                DirtyPanes::SIDEBAR | DirtyPanes::MAIN
             }
             BackendEvent::LibrarySongsLoaded(songs) => {
                 self.library_catalog_song_ids.clear();
-                self.song_haystacks = songs
-                    .iter()
-                    .map(|s| {
-                        if let Some(cat) = s.effective_catalog_id() {
-                            self.library_catalog_song_ids.insert(cat.to_string());
-                        }
-                        format!(
-                            "{}\n{}\n{}",
-                            s.title.to_lowercase(),
-                            s.artist.to_lowercase(),
-                            s.album.to_lowercase()
-                        )
-                    })
-                    .collect();
+                for s in songs.iter() {
+                    if let Some(cat) = s.effective_catalog_id() {
+                        self.library_catalog_song_ids
+                            .insert(SharedString::from(cat));
+                    }
+                }
                 self.library_songs = songs;
-                self.recompute_library_filters();
+                self.songs_filter_dirty = true;
+                if self.active_route == NavRoute::LibrarySongs {
+                    self.ensure_library_filtered_for(&NavRoute::LibrarySongs);
+                }
+                DirtyPanes::MAIN | DirtyPanes::PLAYER_BAR
             }
             BackendEvent::LibraryAlbumsLoaded(albums) => {
                 self.library_catalog_album_ids.clear();
-                self.album_haystacks = albums
-                    .iter()
-                    .map(|a| {
-                        if let Some(cat) = &a.catalog_id {
-                            self.library_catalog_album_ids.insert(cat.clone());
-                        }
-                        format!("{}\n{}", a.name.to_lowercase(), a.artist.to_lowercase())
-                    })
-                    .collect();
+                for a in albums.iter() {
+                    if let Some(cat) = &a.catalog_id {
+                        self.library_catalog_album_ids.insert(cat.clone());
+                    }
+                }
                 self.library_albums = albums;
-                self.recompute_library_filters();
+                self.albums_filter_dirty = true;
+                if self.active_route == NavRoute::LibraryAlbums {
+                    self.ensure_library_filtered_for(&NavRoute::LibraryAlbums);
+                }
+                DirtyPanes::MAIN
             }
             BackendEvent::LibraryArtistsLoaded(artists) => {
-                self.artist_haystacks = artists
-                    .iter()
-                    .map(|a| a.name.to_lowercase())
-                    .collect();
                 self.library_artists = artists;
-                self.recompute_library_filters();
+                self.artists_filter_dirty = true;
+                if self.active_route == NavRoute::LibraryArtists {
+                    self.ensure_library_filtered_for(&NavRoute::LibraryArtists);
+                }
+                DirtyPanes::MAIN
             }
             BackendEvent::LibraryPlaylistsLoaded(playlists) => {
                 self.library_playlists = playlists;
+                DirtyPanes::SIDEBAR
             }
             BackendEvent::DetailLoaded { request_id, detail } => {
-                self.details_cache.insert(request_id, Arc::new(detail));
+                self.insert_detail_cache(request_id, detail);
+                self.detail_rev = self.detail_rev.wrapping_add(1);
+                if matches!(self.active_route, NavRoute::Detail(_)) {
+                    DirtyPanes::MAIN
+                } else {
+                    0
+                }
             }
             BackendEvent::LyricsLoaded(lyrics) => {
-                self.lyrics_by_track
-                    .insert(lyrics.track_id.clone(), Arc::new(lyrics));
-            }
-            BackendEvent::ArtworkReady { cache_key, path } => {
-                if let Some(pair) = parse_cache_key_pair(&cache_key) {
-                    self.artwork_requested.borrow_mut().remove(&pair);
-                    self.artwork_paths.insert(pair, Arc::from(path.as_path()));
+                let key = lyrics.track_id.clone();
+                self.insert_lyrics_cache(key, lyrics);
+                self.last_notified_lyric = None;
+                if self.right_panel == Some(RightPanelMode::Lyrics) {
+                    DirtyPanes::RIGHT_PANEL
+                } else {
+                    0
                 }
             }
-            BackendEvent::ArtworkFailed { cache_key } => {
-                if let Some(pair) = parse_cache_key_pair(&cache_key) {
-                    self.artwork_requested
-                        .borrow_mut()
-                        .insert(pair, Some(Instant::now()));
+            BackendEvent::ArtworkReady { hash, size, path } => {
+                let pair = (hash, size);
+                let panes = self
+                    .artwork_requested
+                    .borrow_mut()
+                    .remove(&pair)
+                    .map(|e| e.panes)
+                    .unwrap_or(
+                        DirtyPanes::SIDEBAR
+                            | DirtyPanes::MAIN
+                            | DirtyPanes::RIGHT_PANEL
+                            | DirtyPanes::PLAYER_BAR,
+                    );
+                self.insert_artwork_path(pair, path);
+                panes
+            }
+            BackendEvent::ArtworkFailed { hash, size } => {
+                let pair = (hash, size);
+                let mut reqs = self.artwork_requested.borrow_mut();
+                if let Some(entry) = reqs.get_mut(&pair) {
+                    entry.failed_at = Some(Instant::now());
+                } else if reqs.len() < MAX_ARTWORK_PATH_ENTRIES {
+                    reqs.insert(
+                        pair,
+                        ArtworkRequestEntry {
+                            failed_at: Some(Instant::now()),
+                            panes: 0,
+                        },
+                    );
                 }
+                0
             }
             BackendEvent::Notification { message, is_error } => {
                 self.notification = Some((message, is_error, Instant::now()));
+                DirtyPanes::MAIN
             }
             BackendEvent::RaiseWindowRequested => {
-                cx.activate(true);
+                _cx.activate(true);
+                0
             }
             BackendEvent::QuitRequested => {
-                cx.quit();
+                _cx.quit();
+                0
             }
         }
+    }
+
+    fn insert_detail_cache(&mut self, key: String, detail: Arc<DetailContent>) {
+        if !self.details_cache.contains_key(&key) {
+            while self.details_cache.len() >= MAX_DETAILS_CACHE_ENTRIES {
+                if let Some(oldest) = self.details_order.pop_front() {
+                    self.details_cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.details_order.push_back(key.clone());
+        }
+        self.details_cache.insert(key, detail);
+    }
+
+    fn insert_lyrics_cache(&mut self, key: SharedString, lyrics: Arc<TrackLyrics>) {
+        if !self.lyrics_by_track.contains_key(&key) {
+            while self.lyrics_by_track.len() >= MAX_LYRICS_CACHE_ENTRIES {
+                if let Some(oldest) = self.lyrics_order.pop_front() {
+                    self.lyrics_by_track.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.lyrics_order.push_back(key.clone());
+        }
+        self.lyrics_by_track.insert(key, lyrics);
+    }
+
+    fn insert_artwork_path(&mut self, pair: (u64, u32), path: Arc<Path>) {
+        if !self.artwork_paths.contains_key(&pair) {
+            while self.artwork_paths.len() >= MAX_ARTWORK_PATH_ENTRIES {
+                if let Some(oldest) = self.artwork_order.pop_front() {
+                    self.artwork_paths.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.artwork_order.push_back(pair);
+        }
+        self.artwork_paths.insert(pair, path);
     }
 
     pub fn set_notification(&mut self, msg: &str, is_error: bool, cx: &mut Context<Self>) {
         self.notification = Some((msg.to_string(), is_error, Instant::now()));
-        cx.notify();
+        self.sync_tick_task(cx);
+        self.notify_panes(DirtyPanes::MAIN, cx);
     }
 
-    pub fn artwork_for(&self, url: Option<&str>, size: u32) -> Option<Arc<Path>> {
+    pub fn artwork_for(&self, url: Option<&str>, size: u32, pane: u8) -> Option<Arc<Path>> {
         let url = url?.trim();
         if url.is_empty() {
             return None;
         }
-        let hash = artwork_cache_key_u64(url, size);
-        let pair = (hash, size);
+        let bucket = effective_artwork_bucket(url, size);
+        let hash = artwork_cache_key_u64(url, bucket);
+        let pair = (hash, bucket);
         if let Some(path) = self.artwork_paths.get(&pair) {
             return Some(Arc::clone(path));
         }
 
         let mut reqs = self.artwork_requested.borrow_mut();
-        let should_request = match reqs.get(&pair) {
-            None => true,
-            Some(None) => false,
-            Some(Some(failed_at)) => failed_at.elapsed() >= Duration::from_secs(30),
-        };
-        if should_request {
-            reqs.insert(pair, None);
-            let _ = self.cmd_tx.send(BackendCommand::RequestArtwork {
-                url: url.to_string(),
-                size,
-            });
+        if reqs.len() >= MAX_ARTWORK_PATH_ENTRIES {
+            reqs.retain(|_, v| v.failed_at.is_none_or(|t| t.elapsed() < Duration::from_secs(30)));
+            if reqs.len() >= MAX_ARTWORK_PATH_ENTRIES {
+                reqs.clear();
+            }
+        }
+        match reqs.get_mut(&pair) {
+            None => {
+                reqs.insert(
+                    pair,
+                    ArtworkRequestEntry {
+                        failed_at: None,
+                        panes: pane,
+                    },
+                );
+                let _ = self.cmd_tx.send(BackendCommand::RequestArtwork {
+                    url: url.to_string(),
+                    size: bucket,
+                });
+            }
+            Some(entry) => {
+                entry.panes |= pane;
+                if let Some(failed_at) = entry.failed_at
+                    && failed_at.elapsed() >= Duration::from_secs(30)
+                {
+                    entry.failed_at = None;
+                    let _ = self.cmd_tx.send(BackendCommand::RequestArtwork {
+                        url: url.to_string(),
+                        size: bucket,
+                    });
+                }
+            }
         }
         None
     }
@@ -607,13 +980,28 @@ impl AppleMusicApp {
             } else {
                 self.persist_ui_prefs();
             }
+            let route_now = self.active_route.clone();
+            self.ensure_library_filtered_for(&route_now);
+            let mut mask = DirtyPanes::MAIN | DirtyPanes::SIDEBAR;
+            if self.focused_input == FocusedInput::CatalogSearch {
+                mask |= DirtyPanes::SIDEBAR;
+            }
             self.focused_input = FocusedInput::None;
             self.select_all_active = false;
-            cx.notify();
+            self.notify_panes(mask, cx);
         } else if self.focused_input != FocusedInput::None {
+            let was_search = self.focused_input == FocusedInput::CatalogSearch;
+            let was_filter = self.focused_input == FocusedInput::LibraryFilter;
             self.focused_input = FocusedInput::None;
             self.select_all_active = false;
-            cx.notify();
+            let mut mask = 0u8;
+            if was_search {
+                mask |= DirtyPanes::SIDEBAR;
+            }
+            if was_filter {
+                mask |= DirtyPanes::MAIN;
+            }
+            self.notify_panes(mask, cx);
         }
     }
 
@@ -625,10 +1013,12 @@ impl AppleMusicApp {
         ) {
             self.focused_input = FocusedInput::None;
             self.select_all_active = false;
+            let route_now = self.active_route.clone();
+            self.ensure_library_filtered_for(&route_now);
             if !matches!(self.active_route, NavRoute::Detail(_)) {
                 self.persist_ui_prefs();
             }
-            cx.notify();
+            self.notify_panes(DirtyPanes::MAIN | DirtyPanes::SIDEBAR, cx);
         }
     }
 
@@ -640,10 +1030,12 @@ impl AppleMusicApp {
         ) {
             self.focused_input = FocusedInput::None;
             self.select_all_active = false;
+            let route_now = self.active_route.clone();
+            self.ensure_library_filtered_for(&route_now);
             if !matches!(self.active_route, NavRoute::Detail(_)) {
                 self.persist_ui_prefs();
             }
-            cx.notify();
+            self.notify_panes(DirtyPanes::MAIN | DirtyPanes::SIDEBAR, cx);
         }
     }
 
@@ -715,31 +1107,35 @@ impl AppleMusicApp {
             && !aid.is_empty()
         {
             let is_lib = aid.starts_with("l.");
-            self.open_album(aid.clone(), is_lib, track.album.clone(), cx);
+            self.open_album(aid.to_string(), is_lib, track.album.to_string(), cx);
             return;
         }
         let target_album = track.album.trim();
+        let target_artist = track.artist.trim();
         if !target_album.is_empty()
             && let Some(found) = self
                 .library_albums
                 .iter()
                 .find(|a| {
                     a.name.eq_ignore_ascii_case(target_album)
-                        && (track.artist.is_empty()
-                            || a.artist.eq_ignore_ascii_case(track.artist.trim()))
+                        && (target_artist.is_empty() || a.artist.eq_ignore_ascii_case(target_artist))
                 })
                 .or_else(|| {
                     self.library_albums
                         .iter()
                         .find(|a| a.name.eq_ignore_ascii_case(target_album))
                 })
-                .cloned()
         {
-            self.open_album(found.id, found.is_library, found.name, cx);
+            let id = found.id.to_string();
+            let is_lib = found.is_library;
+            let name = found.name.to_string();
+            self.open_album(id, is_lib, name, cx);
             return;
         }
         if !target_album.is_empty() {
-            self.search_query = format!("{target_album} {}", track.artist).trim().to_string();
+            self.search_query = format!("{target_album} {}", track.artist)
+                .trim()
+                .to_string();
             self.trigger_catalog_search(cx);
         }
     }
@@ -749,7 +1145,7 @@ impl AppleMusicApp {
             && !aid.is_empty()
         {
             let is_lib = aid.starts_with("r.");
-            self.open_artist(aid.clone(), is_lib, track.artist.clone(), cx);
+            self.open_artist(aid.to_string(), is_lib, track.artist.to_string(), cx);
             return;
         }
         let target_artist = track.artist.trim();
@@ -758,12 +1154,12 @@ impl AppleMusicApp {
                 .library_artists
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case(target_artist))
-                .cloned()
         {
-            if let Some(cat_id) = found.catalog_id {
-                self.open_artist(cat_id, false, found.name, cx);
+            let name = found.name.to_string();
+            if let Some(cat_id) = &found.catalog_id {
+                self.open_artist(cat_id.to_string(), false, name, cx);
             } else {
-                self.open_artist(found.id, found.is_library, found.name, cx);
+                self.open_artist(found.id.to_string(), found.is_library, name, cx);
             }
             return;
         }
@@ -844,6 +1240,7 @@ impl AppleMusicApp {
     }
 
     pub fn toggle_right_panel(&mut self, mode: RightPanelMode, cx: &mut Context<Self>) {
+        let was_some = self.right_panel.is_some();
         if self.right_panel == Some(mode) {
             self.right_panel = None;
         } else {
@@ -853,11 +1250,22 @@ impl AppleMusicApp {
                     .scroll_to_item(self.playback.queue_position, ScrollStrategy::Center);
             }
             if mode == RightPanelMode::Lyrics {
-                self.last_lyric_scroll = None;
+                self.right_panel_view.update(cx, |rp, _| {
+                    rp.last_lyric_scroll = None;
+                });
+                self.last_notified_lyric = None;
             }
         }
+        let is_some = self.right_panel.is_some();
         self.persist_ui_prefs();
-        cx.notify();
+        let mut mask = DirtyPanes::PLAYER_BAR;
+        if was_some != is_some {
+            mask |= DirtyPanes::ROOT | DirtyPanes::MAIN;
+        }
+        if is_some {
+            mask |= DirtyPanes::RIGHT_PANEL;
+        }
+        self.notify_panes(mask, cx);
     }
 
     pub fn set_volume(&mut self, vol: f64, cx: &mut Context<Self>) {
@@ -868,13 +1276,15 @@ impl AppleMusicApp {
         self.playback.volume = clamped;
         self.last_sent_volume = clamped;
         let _ = self.cmd_tx.send(BackendCommand::SetVolume(clamped));
-        cx.notify();
+        self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
     }
 
     pub fn begin_volume_drag(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
         self.active_drag = ActiveDrag::Volume;
         if let Some(vol) = slider_fraction(mouse_x, self.volume_bar_bounds.get()) {
             self.set_volume(vol, cx);
+        } else {
+            self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
         }
     }
 
@@ -885,7 +1295,7 @@ impl AppleMusicApp {
         self.active_drag = ActiveDrag::Seek;
         if let Some(frac) = slider_fraction(mouse_x, self.seek_bar_bounds.get()) {
             self.seek_drag_secs = Some(frac * self.playback.duration_secs);
-            cx.notify();
+            self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
         }
     }
 
@@ -913,7 +1323,7 @@ impl AppleMusicApp {
                         self.last_sent_volume = vol;
                         let _ = self.cmd_tx.send(BackendCommand::SetVolume(vol));
                     }
-                    cx.notify();
+                    self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
                 }
             }
             ActiveDrag::Seek => {
@@ -921,7 +1331,7 @@ impl AppleMusicApp {
                     && let Some(frac) = slider_fraction(ev.position.x, self.seek_bar_bounds.get())
                 {
                     self.seek_drag_secs = Some(frac * self.playback.duration_secs);
-                    cx.notify();
+                    self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
                 }
             }
             ActiveDrag::None => {}
@@ -937,14 +1347,14 @@ impl AppleMusicApp {
                     let _ = self.cmd_tx.send(BackendCommand::SetVolume(vol));
                 }
                 self.active_drag = ActiveDrag::None;
-                cx.notify();
+                self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
             }
             ActiveDrag::Seek => {
                 self.active_drag = ActiveDrag::None;
                 if let Some(target) = self.seek_drag_secs.take() {
                     self.seek_to_optimistic(target);
                 }
-                cx.notify();
+                self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
             }
             ActiveDrag::None => {}
         }
@@ -959,6 +1369,7 @@ impl AppleMusicApp {
         self.playback.current_time_secs = clamped;
         self.last_time_sync = Instant::now();
         self.seek_grace_until = Some(Instant::now() + Duration::from_millis(450));
+        self.last_notified_lyric = None;
         let _ = self.cmd_tx.send(BackendCommand::Seek(clamped));
     }
 
@@ -984,10 +1395,11 @@ impl AppleMusicApp {
         } else {
             self.song_sort = (field, true);
         }
-        self.recompute_library_filters();
+        self.songs_filter_dirty = true;
+        self.ensure_library_filtered_for(&NavRoute::LibrarySongs);
         self.songs_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
-        cx.notify();
+        self.notify_panes(DirtyPanes::MAIN, cx);
     }
 
     pub fn set_album_sort(&mut self, field: AlbumSortField, cx: &mut Context<Self>) {
@@ -999,38 +1411,56 @@ impl AppleMusicApp {
             let default_asc = field != AlbumSortField::Year;
             self.album_sort = (field, default_asc);
         }
-        self.recompute_library_filters();
+        self.albums_filter_dirty = true;
+        self.ensure_library_filtered_for(&NavRoute::LibraryAlbums);
         self.albums_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
-        cx.notify();
+        self.notify_panes(DirtyPanes::MAIN, cx);
     }
 
-    pub fn recompute_library_filters(&mut self) {
-        let q = self.library_filter.trim().to_lowercase();
-        let (song_field, song_asc) = self.song_sort;
-        let (album_field, album_asc) = self.album_sort;
+    pub fn mark_library_filter_changed(&mut self) {
+        self.songs_filter_dirty = true;
+        self.albums_filter_dirty = true;
+        self.artists_filter_dirty = true;
+        let route_now = self.active_route.clone();
+        self.ensure_library_filtered_for(&route_now);
+        match route_now {
+            NavRoute::LibrarySongs => self
+                .songs_scroll_handle
+                .scroll_to_item(0, ScrollStrategy::Top),
+            NavRoute::LibraryAlbums => self
+                .albums_scroll_handle
+                .scroll_to_item(0, ScrollStrategy::Top),
+            NavRoute::LibraryArtists => self
+                .artists_scroll_handle
+                .scroll_to_item(0, ScrollStrategy::Top),
+            _ => {}
+        }
+    }
 
-        self.filtered_song_indices = filter_and_sort_song_indices(
-            &self.library_songs,
-            &self.song_haystacks,
-            &q,
-            song_field,
-            song_asc,
-        );
-        self.filtered_album_indices = filter_and_sort_album_indices(
-            &self.library_albums,
-            &self.album_haystacks,
-            &q,
-            album_field,
-            album_asc,
-        );
-        self.filtered_artist_indices = filter_artist_indices(&self.artist_haystacks, &q);
-        self.songs_scroll_handle
-            .scroll_to_item(0, ScrollStrategy::Top);
-        self.albums_scroll_handle
-            .scroll_to_item(0, ScrollStrategy::Top);
-        self.artists_scroll_handle
-            .scroll_to_item(0, ScrollStrategy::Top);
+    pub fn ensure_library_filtered_for(&mut self, route: &NavRoute) {
+        match route {
+            NavRoute::LibrarySongs if self.songs_filter_dirty => {
+                let q = self.library_filter.trim().to_lowercase();
+                let (field, asc) = self.song_sort;
+                self.filtered_song_indices =
+                    filter_and_sort_song_indices(&self.library_songs, &q, field, asc);
+                self.songs_filter_dirty = false;
+            }
+            NavRoute::LibraryAlbums if self.albums_filter_dirty => {
+                let q = self.library_filter.trim().to_lowercase();
+                let (field, asc) = self.album_sort;
+                self.filtered_album_indices =
+                    filter_and_sort_album_indices(&self.library_albums, &q, field, asc);
+                self.albums_filter_dirty = false;
+            }
+            NavRoute::LibraryArtists if self.artists_filter_dirty => {
+                let q = self.library_filter.trim().to_lowercase();
+                self.filtered_artist_indices = filter_artist_indices(&self.library_artists, &q);
+                self.artists_filter_dirty = false;
+            }
+            _ => {}
+        }
     }
 
     pub fn trigger_catalog_search(&mut self, cx: &mut Context<Self>) {
@@ -1043,6 +1473,8 @@ impl AppleMusicApp {
         self.recent_searches.retain(|prev| !prev.eq_ignore_ascii_case(&q));
         self.recent_searches.insert(0, q.clone());
         self.recent_searches.truncate(8);
+        self.recent_searches_rev = self.recent_searches_rev.wrapping_add(1);
+        self.search_rev = self.search_rev.wrapping_add(1);
         let _ = self.cmd_tx.send(BackendCommand::Search(q));
         self.navigate_to(NavRoute::Search, cx);
     }
@@ -1064,7 +1496,7 @@ impl AppleMusicApp {
             FocusedInput::CatalogSearch => pop_word(&mut self.search_query),
             FocusedInput::LibraryFilter => {
                 pop_word(&mut self.library_filter);
-                self.recompute_library_filters();
+                self.mark_library_filter_changed();
             }
             FocusedInput::None => {}
         }
@@ -1075,6 +1507,14 @@ impl AppleMusicApp {
             FocusedInput::CatalogSearch => Some(&mut self.search_query),
             FocusedInput::LibraryFilter => Some(&mut self.library_filter),
             FocusedInput::None => None,
+        }
+    }
+
+    fn focused_input_pane_mask(&self) -> u8 {
+        match self.focused_input {
+            FocusedInput::CatalogSearch => DirtyPanes::SIDEBAR,
+            FocusedInput::LibraryFilter => DirtyPanes::MAIN,
+            FocusedInput::None => 0,
         }
     }
 
@@ -1089,13 +1529,14 @@ impl AppleMusicApp {
 
         if key == "escape" {
             if self.focused_input != FocusedInput::None {
+                let mask = self.focused_input_pane_mask();
                 self.focused_input = FocusedInput::None;
                 self.select_all_active = false;
-                cx.notify();
+                self.notify_panes(mask, cx);
             } else if self.right_panel.is_some() {
                 self.right_panel = None;
                 self.persist_ui_prefs();
-                cx.notify();
+                self.notify_panes(DirtyPanes::ROOT | DirtyPanes::MAIN | DirtyPanes::PLAYER_BAR, cx);
             } else if !self.nav_stack.is_empty() {
                 self.go_back(cx);
             }
@@ -1103,13 +1544,15 @@ impl AppleMusicApp {
         }
 
         if mods.control && key == "k" {
+            let prev = self.focused_input_pane_mask();
             self.focused_input = FocusedInput::CatalogSearch;
             self.select_all_active = false;
-            cx.notify();
+            self.notify_panes(DirtyPanes::SIDEBAR | prev, cx);
             return;
         }
 
         if mods.control && key == "f" {
+            let prev = self.focused_input_pane_mask();
             let on_library = matches!(
                 self.active_route,
                 NavRoute::LibrarySongs | NavRoute::LibraryAlbums | NavRoute::LibraryArtists
@@ -1120,7 +1563,7 @@ impl AppleMusicApp {
                 FocusedInput::CatalogSearch
             };
             self.select_all_active = false;
-            cx.notify();
+            self.notify_panes(self.focused_input_pane_mask() | prev, cx);
             return;
         }
 
@@ -1152,21 +1595,28 @@ impl AppleMusicApp {
         }
 
         if self.focused_input != FocusedInput::None {
+            let pane_mask = self.focused_input_pane_mask();
             if mods.control && key == "a" {
                 self.select_all_active = true;
-                cx.notify();
+                self.notify_panes(pane_mask, cx);
                 return;
             }
             if mods.control && key == "u" {
                 self.select_all_active = false;
                 let was_filter = self.focused_input == FocusedInput::LibraryFilter;
+                let was_search_empty = self.search_query.is_empty();
                 if let Some(s) = self.active_input_mut() {
                     s.clear();
                 }
                 if was_filter {
-                    self.recompute_library_filters();
+                    self.mark_library_filter_changed();
                 }
-                cx.notify();
+                let extra = if !was_filter && !was_search_empty && self.active_route == NavRoute::Search {
+                    DirtyPanes::MAIN
+                } else {
+                    0
+                };
+                self.notify_panes(pane_mask | extra, cx);
                 return;
             }
             if mods.control && (key == "c" || key == "x") {
@@ -1178,17 +1628,21 @@ impl AppleMusicApp {
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
+                let mut extra = 0u8;
                 if key == "x" {
                     self.select_all_active = false;
                     let was_filter = self.focused_input == FocusedInput::LibraryFilter;
+                    let was_search_empty = self.search_query.is_empty();
                     if let Some(s) = self.active_input_mut() {
                         s.clear();
                     }
                     if was_filter {
-                        self.recompute_library_filters();
+                        self.mark_library_filter_changed();
+                    } else if !was_search_empty && self.active_route == NavRoute::Search {
+                        extra |= DirtyPanes::MAIN;
                     }
                 }
-                cx.notify();
+                self.notify_panes(pane_mask | extra, cx);
                 return;
             }
             if mods.control && key == "v" {
@@ -1198,6 +1652,7 @@ impl AppleMusicApp {
                     let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
                     let replace = std::mem::take(&mut self.select_all_active);
                     let was_filter = self.focused_input == FocusedInput::LibraryFilter;
+                    let was_search_empty = self.search_query.is_empty();
                     if let Some(s) = self.active_input_mut() {
                         if replace {
                             s.clear();
@@ -1205,9 +1660,17 @@ impl AppleMusicApp {
                         s.push_str(&clean);
                     }
                     if was_filter {
-                        self.recompute_library_filters();
+                        self.mark_library_filter_changed();
                     }
-                    cx.notify();
+                    let extra = if !was_filter
+                        && was_search_empty != self.search_query.is_empty()
+                        && self.active_route == NavRoute::Search
+                    {
+                        DirtyPanes::MAIN
+                    } else {
+                        0
+                    };
+                    self.notify_panes(pane_mask | extra, cx);
                 }
                 return;
             }
@@ -1215,12 +1678,13 @@ impl AppleMusicApp {
             if key == "backspace" {
                 let replace = std::mem::take(&mut self.select_all_active);
                 let was_filter = self.focused_input == FocusedInput::LibraryFilter;
+                let was_search_empty = self.search_query.is_empty();
                 if replace {
                     if let Some(s) = self.active_input_mut() {
                         s.clear();
                     }
                     if was_filter {
-                        self.recompute_library_filters();
+                        self.mark_library_filter_changed();
                     }
                 } else if mods.control {
                     self.delete_last_word_in_focused();
@@ -1229,10 +1693,18 @@ impl AppleMusicApp {
                         s.pop();
                     }
                     if was_filter {
-                        self.recompute_library_filters();
+                        self.mark_library_filter_changed();
                     }
                 }
-                cx.notify();
+                let extra = if !was_filter
+                    && was_search_empty != self.search_query.is_empty()
+                    && self.active_route == NavRoute::Search
+                {
+                    DirtyPanes::MAIN
+                } else {
+                    0
+                };
+                self.notify_panes(pane_mask | extra, cx);
                 return;
             }
 
@@ -1242,7 +1714,7 @@ impl AppleMusicApp {
                     self.trigger_catalog_search(cx);
                 } else {
                     self.focused_input = FocusedInput::None;
-                    cx.notify();
+                    self.notify_panes(DirtyPanes::MAIN, cx);
                 }
                 return;
             }
@@ -1264,6 +1736,7 @@ impl AppleMusicApp {
             if let Some(ch) = text_to_insert {
                 let replace = std::mem::take(&mut self.select_all_active);
                 let was_filter = self.focused_input == FocusedInput::LibraryFilter;
+                let was_search_empty = self.search_query.is_empty();
                 if let Some(s) = self.active_input_mut() {
                     if replace {
                         s.clear();
@@ -1271,18 +1744,25 @@ impl AppleMusicApp {
                     s.push_str(ch);
                 }
                 if was_filter {
-                    self.recompute_library_filters();
+                    self.mark_library_filter_changed();
                 }
-                cx.notify();
+                let extra = if !was_filter
+                    && was_search_empty != self.search_query.is_empty()
+                    && self.active_route == NavRoute::Search
+                {
+                    DirtyPanes::MAIN
+                } else {
+                    0
+                };
+                self.notify_panes(pane_mask | extra, cx);
             }
             return;
         }
 
-        // Global player & navigation shortcuts when no text field is active.
         if key == "/" && !mods.control && !mods.alt && !mods.platform {
             self.focused_input = FocusedInput::CatalogSearch;
             self.select_all_active = false;
-            cx.notify();
+            self.notify_panes(DirtyPanes::SIDEBAR, cx);
         } else if key == "space" && !mods.control && !mods.alt && !mods.platform {
             let _ = self.cmd_tx.send(BackendCommand::TogglePlayPause);
         } else if mods.control && key == "right" {
@@ -1292,11 +1772,11 @@ impl AppleMusicApp {
         } else if mods.shift && key == "right" {
             let target = self.current_playback_secs() + 10.0;
             self.seek_to_optimistic(target);
-            cx.notify();
+            self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
         } else if mods.shift && key == "left" {
             let target = self.current_playback_secs() - 10.0;
             self.seek_to_optimistic(target);
-            cx.notify();
+            self.notify_panes(DirtyPanes::PLAYER_BAR, cx);
         } else if mods.control && key == "up" {
             self.set_volume(self.playback.volume + 0.05, cx);
         } else if mods.control && key == "down" {
@@ -1320,23 +1800,26 @@ impl AppleMusicApp {
 
 impl Render for AppleMusicApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let next_title = match &self.playback.now_playing {
-            Some(t) => format!("{} — {} · Apple Music", t.title, t.artist),
-            None => "Apple Music".to_string(),
-        };
-        if next_title != self.last_window_title {
-            window.set_window_title(&next_title);
-            self.last_window_title = next_title;
+        let next_scale = window.scale_factor();
+        if (next_scale - self.scale_factor).abs() > 0.05 {
+            self.scale_factor = next_scale;
         }
 
-        let viewport_w = window.viewport_size().width;
-        let sidebar_w = px(236.);
-        let panel_w = if self.right_panel.is_some() {
-            px(320.)
-        } else {
-            px(0.)
-        };
-        let main_width = (viewport_w - sidebar_w - panel_w).max(px(260.));
+        if self.title_dirty {
+            self.title_dirty = false;
+            let next_title = match &self.playback.now_playing {
+                Some(t) => format!("{} — {} · Apple Music", t.title, t.artist),
+                None => "Apple Music".to_string(),
+            };
+            if next_title != self.last_window_title {
+                window.set_window_title(&next_title);
+                self.last_window_title = next_title;
+            }
+        }
+
+        let sidebar_style = div().w(px(236.)).h_full().flex_none().style().clone();
+        let main_style = div().flex_1().min_w_0().h_full().style().clone();
+        let player_style = div().w_full().h(px(84.)).flex_none().style().clone();
 
         let mut middle = div()
             .flex_1()
@@ -1344,11 +1827,12 @@ impl Render for AppleMusicApp {
             .w_full()
             .flex()
             .flex_row()
-            .child(render_sidebar(self, cx))
-            .child(render_main_area(self, main_width, cx));
+            .child(self.sidebar_view.clone().cached(sidebar_style))
+            .child(self.main_area_view.clone().cached(main_style));
 
-        if let Some(mode) = self.right_panel {
-            middle = middle.child(render_right_panel(self, mode, window, cx));
+        if self.right_panel.is_some() {
+            let panel_style = div().w(px(320.)).h_full().flex_none().style().clone();
+            middle = middle.child(self.right_panel_view.clone().cached(panel_style));
         }
 
         div()
@@ -1386,15 +1870,8 @@ impl Render for AppleMusicApp {
             .flex()
             .flex_col()
             .child(middle)
-            .child(render_player_bar(self, cx))
+            .child(self.player_bar_view.clone().cached(player_style))
     }
-}
-
-fn parse_cache_key_pair(cache_key: &str) -> Option<(u64, u32)> {
-    let (hex, sz) = cache_key.split_once('_')?;
-    let hash = u64::from_str_radix(hex, 16).ok()?;
-    let size = sz.parse::<u32>().ok()?;
-    Some((hash, size))
 }
 
 fn route_to_pref_str(route: &NavRoute) -> Option<&'static str> {
@@ -1423,9 +1900,53 @@ fn pref_str_to_route(s: &str) -> Option<NavRoute> {
     }
 }
 
+pub fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        for i in 0..=hb.len() - nb.len() {
+            if hb[i].to_ascii_lowercase() == first {
+                let mut matched = true;
+                for j in 1..nb.len() {
+                    if hb[i + j].to_ascii_lowercase() != nb[j] {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+pub fn cmp_icase(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 pub fn filter_and_sort_song_indices(
     songs: &[Track],
-    haystacks: &[String],
     q_lower: &str,
     sort_field: SongSortField,
     ascending: bool,
@@ -1435,11 +1956,10 @@ pub fn filter_and_sort_song_indices(
     } else {
         (0..songs.len())
             .filter(|&i| {
-                haystacks.get(i).is_some_and(|h| h.contains(q_lower))
-                    || (i >= haystacks.len()
-                        && (songs[i].title.to_lowercase().contains(q_lower)
-                            || songs[i].artist.to_lowercase().contains(q_lower)
-                            || songs[i].album.to_lowercase().contains(q_lower)))
+                let s = &songs[i];
+                contains_icase(&s.title, q_lower)
+                    || contains_icase(&s.artist, q_lower)
+                    || contains_icase(&s.album, q_lower)
             })
             .collect()
     };
@@ -1450,10 +1970,10 @@ pub fn filter_and_sort_song_indices(
             let tb = &songs[b];
             let ord = match sort_field {
                 SongSortField::Default => Ordering::Equal,
-                SongSortField::Title => cmp_ascii_or_lower(&ta.title, &tb.title),
-                SongSortField::Artist => cmp_ascii_or_lower(&ta.artist, &tb.artist)
-                    .then_with(|| cmp_ascii_or_lower(&ta.title, &tb.title)),
-                SongSortField::Album => cmp_ascii_or_lower(&ta.album, &tb.album)
+                SongSortField::Title => cmp_icase(&ta.title, &tb.title),
+                SongSortField::Artist => cmp_icase(&ta.artist, &tb.artist)
+                    .then_with(|| cmp_icase(&ta.title, &tb.title)),
+                SongSortField::Album => cmp_icase(&ta.album, &tb.album)
                     .then_with(|| ta.track_number.cmp(&tb.track_number)),
                 SongSortField::Duration => ta.duration_ms.cmp(&tb.duration_ms),
             };
@@ -1465,7 +1985,6 @@ pub fn filter_and_sort_song_indices(
 
 pub fn filter_and_sort_album_indices(
     albums: &[Album],
-    haystacks: &[String],
     q_lower: &str,
     sort_field: AlbumSortField,
     ascending: bool,
@@ -1475,10 +1994,8 @@ pub fn filter_and_sort_album_indices(
     } else {
         (0..albums.len())
             .filter(|&i| {
-                haystacks.get(i).is_some_and(|h| h.contains(q_lower))
-                    || (i >= haystacks.len()
-                        && (albums[i].name.to_lowercase().contains(q_lower)
-                            || albums[i].artist.to_lowercase().contains(q_lower)))
+                let a = &albums[i];
+                contains_icase(&a.name, q_lower) || contains_icase(&a.artist, q_lower)
             })
             .collect()
     };
@@ -1489,12 +2006,20 @@ pub fn filter_and_sort_album_indices(
             let ab = &albums[b];
             let ord = match sort_field {
                 AlbumSortField::Default => Ordering::Equal,
-                AlbumSortField::Title => cmp_ascii_or_lower(&aa.name, &ab.name),
-                AlbumSortField::Artist => cmp_ascii_or_lower(&aa.artist, &ab.artist)
-                    .then_with(|| cmp_ascii_or_lower(&aa.name, &ab.name)),
+                AlbumSortField::Title => cmp_icase(&aa.name, &ab.name),
+                AlbumSortField::Artist => cmp_icase(&aa.artist, &ab.artist)
+                    .then_with(|| cmp_icase(&aa.name, &ab.name)),
                 AlbumSortField::Year => {
-                    let ya = aa.release_date.as_deref().or(aa.release_year.as_deref()).unwrap_or("");
-                    let yb = ab.release_date.as_deref().or(ab.release_year.as_deref()).unwrap_or("");
+                    let ya = aa
+                        .release_date
+                        .as_deref()
+                        .or(aa.release_year.as_deref())
+                        .unwrap_or("");
+                    let yb = ab
+                        .release_date
+                        .as_deref()
+                        .or(ab.release_year.as_deref())
+                        .unwrap_or("");
                     ya.cmp(yb)
                 }
             };
@@ -1504,27 +2029,13 @@ pub fn filter_and_sort_album_indices(
     indices
 }
 
-pub fn filter_artist_indices(haystacks: &[String], q_lower: &str) -> Vec<usize> {
+pub fn filter_artist_indices(artists: &[Artist], q_lower: &str) -> Vec<usize> {
     if q_lower.is_empty() {
-        (0..haystacks.len()).collect()
+        (0..artists.len()).collect()
     } else {
-        (0..haystacks.len())
-            .filter(|&i| haystacks[i].contains(q_lower))
+        (0..artists.len())
+            .filter(|&i| contains_icase(&artists[i].name, q_lower))
             .collect()
-    }
-}
-
-fn cmp_ascii_or_lower(a: &str, b: &str) -> Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
-            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        a.len().cmp(&b.len())
-    } else {
-        a.to_lowercase().cmp(&b.to_lowercase())
     }
 }
 
@@ -1597,36 +2108,46 @@ mod tests {
         let mut back = Vec::new();
         let mut forward = Vec::new();
 
-        // Empty stacks are no-ops.
         assert!(!history_back(&mut active, &mut back, &mut forward));
         assert!(!history_forward(&mut active, &mut back, &mut forward));
 
         assert!(history_navigate(&mut active, &mut back, &mut forward, NavRoute::Charts));
-        assert!(history_navigate(&mut active, &mut back, &mut forward, NavRoute::LibrarySongs));
+        assert!(history_navigate(
+            &mut active,
+            &mut back,
+            &mut forward,
+            NavRoute::LibrarySongs
+        ));
         assert_eq!(active, NavRoute::LibrarySongs);
         assert_eq!(back, vec![NavRoute::Home, NavRoute::Charts]);
         assert!(forward.is_empty());
 
-        // Same-route navigation is ignored.
-        assert!(!history_navigate(&mut active, &mut back, &mut forward, NavRoute::LibrarySongs));
+        assert!(!history_navigate(
+            &mut active,
+            &mut back,
+            &mut forward,
+            NavRoute::LibrarySongs
+        ));
 
-        // Back moves to Charts and records LibrarySongs on forward stack.
         assert!(history_back(&mut active, &mut back, &mut forward));
         assert_eq!(active, NavRoute::Charts);
         assert_eq!(back, vec![NavRoute::Home]);
         assert_eq!(forward, vec![NavRoute::LibrarySongs]);
 
-        // Forward restores LibrarySongs.
         assert!(history_forward(&mut active, &mut back, &mut forward));
         assert_eq!(active, NavRoute::LibrarySongs);
         assert_eq!(back, vec![NavRoute::Home, NavRoute::Charts]);
         assert!(forward.is_empty());
 
-        // Navigating to a new route after Back clears Forward history.
         assert!(history_back(&mut active, &mut back, &mut forward));
         assert_eq!(active, NavRoute::Charts);
         assert!(!forward.is_empty());
-        assert!(history_navigate(&mut active, &mut back, &mut forward, NavRoute::LibraryAlbums));
+        assert!(history_navigate(
+            &mut active,
+            &mut back,
+            &mut forward,
+            NavRoute::LibraryAlbums
+        ));
         assert!(forward.is_empty());
         assert_eq!(active, NavRoute::LibraryAlbums);
     }
@@ -1663,6 +2184,21 @@ mod tests {
     }
 
     #[test]
+    fn test_contains_icase_and_cmp_icase() {
+        assert!(contains_icase("Daft Punk", ""));
+        assert!(contains_icase("Discovery (Deluxe)", "deluxe"));
+        assert!(contains_icase("Around the World", "world"));
+        assert!(!contains_icase("Short", "much longer needle"));
+        assert!(contains_icase("Café Del Mar", "café"));
+        assert!(!contains_icase("Daft Punk", "justice"));
+
+        assert_eq!(cmp_icase("alpha", "Alpha"), Ordering::Equal);
+        assert_eq!(cmp_icase("Alpha", "beta"), Ordering::Less);
+        assert_eq!(cmp_icase("app", "apple"), Ordering::Less);
+        assert!(cmp_icase("Élan", "beta").is_gt());
+    }
+
+    #[test]
     fn test_filter_and_sort_song_indices() {
         let songs = vec![
             Track {
@@ -1690,37 +2226,33 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let hays: Vec<String> = songs
-            .iter()
-            .map(|t| format!("{} {} {}", t.title, t.artist, t.album).to_lowercase())
-            .collect();
 
         assert_eq!(
-            filter_and_sort_song_indices(&songs, &hays, "", SongSortField::Default, true),
+            filter_and_sort_song_indices(&songs, "", SongSortField::Default, true),
             vec![0, 1, 2]
         );
         assert_eq!(
-            filter_and_sort_song_indices(&songs, &hays, "alpha", SongSortField::Title, true),
+            filter_and_sort_song_indices(&songs, "alpha", SongSortField::Title, true),
             vec![1, 2]
         );
         assert_eq!(
-            filter_and_sort_song_indices(&songs, &hays, "", SongSortField::Title, true),
+            filter_and_sort_song_indices(&songs, "", SongSortField::Title, true),
             vec![1, 2, 0]
         );
         assert_eq!(
-            filter_and_sort_song_indices(&songs, &hays, "", SongSortField::Title, false),
+            filter_and_sort_song_indices(&songs, "", SongSortField::Title, false),
             vec![0, 2, 1]
         );
         assert_eq!(
-            filter_and_sort_song_indices(&songs, &hays, "", SongSortField::Artist, true),
+            filter_and_sort_song_indices(&songs, "", SongSortField::Artist, true),
             vec![1, 0, 2]
         );
         assert_eq!(
-            filter_and_sort_song_indices(&songs, &hays, "", SongSortField::Album, true),
+            filter_and_sort_song_indices(&songs, "", SongSortField::Album, true),
             vec![2, 1, 0]
         );
         assert_eq!(
-            filter_and_sort_song_indices(&songs, &hays, "", SongSortField::Duration, false),
+            filter_and_sort_song_indices(&songs, "", SongSortField::Duration, false),
             vec![2, 0, 1]
         );
     }
@@ -1743,42 +2275,50 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let hays: Vec<String> = albums
-            .iter()
-            .map(|a| format!("{} {}", a.name, a.artist).to_lowercase())
-            .collect();
 
         assert_eq!(
-            filter_and_sort_album_indices(&albums, &hays, "", AlbumSortField::Default, true),
+            filter_and_sort_album_indices(&albums, "", AlbumSortField::Default, true),
             vec![0, 1]
         );
         assert_eq!(
-            filter_and_sort_album_indices(&albums, &hays, "", AlbumSortField::Title, true),
+            filter_and_sort_album_indices(&albums, "", AlbumSortField::Title, true),
             vec![1, 0]
         );
         assert_eq!(
-            filter_and_sort_album_indices(&albums, &hays, "", AlbumSortField::Artist, false),
+            filter_and_sort_album_indices(&albums, "", AlbumSortField::Artist, false),
             vec![0, 1]
         );
         assert_eq!(
-            filter_and_sort_album_indices(&albums, &hays, "", AlbumSortField::Year, false),
+            filter_and_sort_album_indices(&albums, "", AlbumSortField::Year, false),
             vec![1, 0]
         );
         assert_eq!(
-            filter_and_sort_album_indices(&albums, &hays, "zulu", AlbumSortField::Title, true),
+            filter_and_sort_album_indices(&albums, "zulu", AlbumSortField::Title, true),
             vec![0]
         );
     }
 
     #[test]
     fn test_filter_artist_indices() {
-        let hays = vec![
-            "daft punk".to_string(),
-            "justice".to_string(),
-            "deadmau5".to_string(),
+        let artists = vec![
+            Artist {
+                id: "1".into(),
+                name: "Daft Punk".into(),
+                ..Default::default()
+            },
+            Artist {
+                id: "2".into(),
+                name: "Justice".into(),
+                ..Default::default()
+            },
+            Artist {
+                id: "3".into(),
+                name: "deadmau5".into(),
+                ..Default::default()
+            },
         ];
-        assert_eq!(filter_artist_indices(&hays, ""), vec![0, 1, 2]);
-        assert_eq!(filter_artist_indices(&hays, "daft"), vec![0]);
-        assert_eq!(filter_artist_indices(&hays, "st"), vec![1]);
+        assert_eq!(filter_artist_indices(&artists, ""), vec![0, 1, 2]);
+        assert_eq!(filter_artist_indices(&artists, "daft"), vec![0]);
+        assert_eq!(filter_artist_indices(&artists, "st"), vec![1]);
     }
 }

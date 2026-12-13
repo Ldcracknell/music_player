@@ -149,12 +149,40 @@ pub struct EmbeddedIcons;
 
 impl AssetSource for EmbeddedIcons {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        for ic in Icon::ALL {
-            if ic.asset_path() == path {
-                return Ok(Some(Cow::Borrowed(ic.svg_bytes())));
-            }
-        }
-        Ok(None)
+        let icon = match path {
+            "icons/music.svg" => Some(Icon::Music),
+            "icons/music-2.svg" => Some(Icon::Music2),
+            "icons/search.svg" => Some(Icon::Search),
+            "icons/x.svg" => Some(Icon::X),
+            "icons/chevron-left.svg" => Some(Icon::ChevronLeft),
+            "icons/chevron-right.svg" => Some(Icon::ChevronRight),
+            "icons/play.svg" => Some(Icon::Play),
+            "icons/pause.svg" => Some(Icon::Pause),
+            "icons/loader.svg" => Some(Icon::Loader),
+            "icons/skip-back.svg" => Some(Icon::SkipBack),
+            "icons/skip-forward.svg" => Some(Icon::SkipForward),
+            "icons/shuffle.svg" => Some(Icon::Shuffle),
+            "icons/repeat.svg" => Some(Icon::Repeat),
+            "icons/repeat-1.svg" => Some(Icon::Repeat1),
+            "icons/volume-x.svg" => Some(Icon::VolumeX),
+            "icons/volume-1.svg" => Some(Icon::Volume1),
+            "icons/volume-2.svg" => Some(Icon::Volume2),
+            "icons/list-music.svg" => Some(Icon::ListMusic),
+            "icons/mic-vocal.svg" => Some(Icon::MicVocal),
+            "icons/plus.svg" => Some(Icon::Plus),
+            "icons/check.svg" => Some(Icon::Check),
+            "icons/trash-2.svg" => Some(Icon::Trash2),
+            "icons/arrow-up-down.svg" => Some(Icon::ArrowUpDown),
+            "icons/clock.svg" => Some(Icon::Clock),
+            "icons/home.svg" => Some(Icon::Home),
+            "icons/sparkles.svg" => Some(Icon::Sparkles),
+            "icons/refresh-cw.svg" => Some(Icon::RefreshCw),
+            "icons/trending-up.svg" => Some(Icon::TrendingUp),
+            "icons/disc-3.svg" => Some(Icon::Disc3),
+            "icons/users.svg" => Some(Icon::Users),
+            _ => None,
+        };
+        Ok(icon.map(|ic| Cow::Borrowed(ic.svg_bytes())))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {

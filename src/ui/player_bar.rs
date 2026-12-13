@@ -1,51 +1,43 @@
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, canvas, div,
-    px, relative,
+    ParentElement, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    canvas, div, px, relative,
 };
 
-use crate::model::{BackendCommand, LibraryItemKind, RepeatMode, format_duration_secs};
+use crate::model::{BackendCommand, LibraryItemKind, RepeatMode, format_duration_shared};
 use crate::ui::components::{artwork_view, icon_button};
 use crate::ui::icons::{Icon, icon, icon_spinning};
 use crate::ui::theme::{
     ACCENT, ACCENT_HOVER, BG_ELEVATED, BG_SIDEBAR, BORDER, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, c,
 };
-use crate::ui::{ActiveDrag, AppleMusicApp, RightPanelMode};
+use crate::ui::{ActiveDrag, AppleMusicApp, DirtyPanes, RightPanelMode};
 
 pub fn render_player_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> AnyElement {
-    let now_playing = app.playback.now_playing.clone();
-    let art_url = now_playing.as_ref().and_then(|t| t.artwork_url.clone());
-    let art_path = app.artwork_for(art_url.as_deref(), 300);
+    let now_playing = app.playback.now_playing.as_ref();
+    let thumb_size = app.thumb_art_size();
+    let art_url = now_playing.and_then(|t| t.artwork_url.as_deref());
+    let art_path = app.artwork_for(art_url, thumb_size, DirtyPanes::PLAYER_BAR);
 
     let title = now_playing
-        .as_ref()
         .map(|t| t.title.clone())
-        .unwrap_or_else(|| "Not Playing".to_string());
+        .unwrap_or_else(|| SharedString::new_static("Not Playing"));
 
-    let in_library = now_playing
-        .as_ref()
-        .and_then(|t| t.effective_catalog_id())
-        .is_some_and(|cid| app.library_catalog_song_ids.contains(cid));
-    let can_add_lib = app.is_authorized
-        && !in_library
-        && now_playing
-            .as_ref()
-            .and_then(|t| t.effective_catalog_id())
-            .is_some();
-    let add_cat_id = now_playing
-        .as_ref()
-        .and_then(|t| t.effective_catalog_id())
-        .map(str::to_string);
+    let cat_id_ref = now_playing.and_then(|t| t.effective_catalog_id());
+    let in_library = cat_id_ref.is_some_and(|cid| app.library_catalog_song_ids.contains(cid));
+    let can_add_lib = app.is_authorized && !in_library && cat_id_ref.is_some();
+    let add_cat_id = cat_id_ref.map(str::to_string);
 
     let cover_el = artwork_view(art_path, 56.0, 7.0);
-    let cover_node: AnyElement = if let Some(track) = now_playing.clone() {
+    let cover_node: AnyElement = if now_playing.is_some() {
         div()
             .id("player-cover")
             .flex_none()
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.open_track_album(&track, cx);
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                if let Some(track) = this.playback.now_playing.clone() {
+                    this.open_track_album(&track, cx);
+                }
             }))
             .child(cover_el)
             .into_any_element()
@@ -53,8 +45,7 @@ pub fn render_player_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp
         cover_el.into_any_element()
     };
 
-    let subtitle_node: AnyElement = if let Some(track) = now_playing.clone() {
-        let t_artist = track.clone();
+    let subtitle_node: AnyElement = if let Some(track) = now_playing {
         let artist_name = track.artist.clone();
         let album_name = track.album.clone();
         let mut row = div()
@@ -71,8 +62,10 @@ pub fn render_player_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp
                     .text_color(c(TEXT_SECONDARY))
                     .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.open_track_artist(&t_artist, cx);
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        if let Some(track) = this.playback.now_playing.clone() {
+                            this.open_track_artist(&track, cx);
+                        }
                     }))
                     .child(artist_name),
             );
@@ -94,8 +87,10 @@ pub fn render_player_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp
                         .text_color(c(TEXT_SECONDARY))
                         .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            this.open_track_album(&track, cx);
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            if let Some(track) = this.playback.now_playing.clone() {
+                                this.open_track_album(&track, cx);
+                            }
                         }))
                         .child(album_name),
                 );
@@ -106,7 +101,7 @@ pub fn render_player_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp
             .truncate()
             .text_size(px(12.))
             .text_color(c(TEXT_SECONDARY))
-            .child("Select a song to start listening")
+            .child(SharedString::new_static("Select a song to start listening"))
             .into_any_element()
     };
 
@@ -292,7 +287,7 @@ pub fn render_player_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp
                         .text_right()
                         .text_size(px(11.))
                         .text_color(if seeking { c(ACCENT) } else { c(TEXT_MUTED) })
-                        .child(format_duration_secs(cur_secs)),
+                        .child(format_duration_shared(cur_secs)),
                 )
                 .child(seek_bar)
                 .child(
@@ -305,15 +300,15 @@ pub fn render_player_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.show_remaining_time = !this.show_remaining_time;
-                            cx.notify();
+                            this.notify_panes(DirtyPanes::PLAYER_BAR, cx);
                         }))
                         .child(if app.show_remaining_time && dur_secs > 0.0 {
-                            format!(
+                            SharedString::from(format!(
                                 "-{}",
-                                format_duration_secs((dur_secs - cur_secs).max(0.0))
-                            )
+                                format_duration_shared((dur_secs - cur_secs).max(0.0))
+                            ))
                         } else {
-                            format_duration_secs(dur_secs)
+                            format_duration_shared(dur_secs)
                         }),
                 ),
         );
@@ -429,9 +424,7 @@ pub fn render_player_bar(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp
         .child(vol_cluster);
 
     div()
-        .h(px(84.))
-        .flex_none()
-        .w_full()
+        .size_full()
         .bg(c(BG_SIDEBAR))
         .border_t_1()
         .border_color(c(BORDER))

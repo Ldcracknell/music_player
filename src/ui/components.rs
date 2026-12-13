@@ -7,7 +7,7 @@ use gpui::{
     StyledImage, Window, div, img, px, rgba,
 };
 
-use crate::model::{Track, format_duration_secs};
+use crate::model::{Track, format_duration_shared, format_row_index_shared};
 use crate::ui::icons::{Icon, icon};
 use crate::ui::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SOFT, BG_BADGE, BG_ELEVATED, BG_SURFACE, BG_SURFACE_HOVER,
@@ -156,10 +156,6 @@ pub fn media_card(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_play: Option<ClickCallback>,
 ) -> AnyElement {
-    let el_id = id.into();
-    let group_name: SharedString = format!("card-grp-{el_id:?}").into();
-    let play_id: SharedString = format!("card-play-{el_id:?}").into();
-
     let mut cover = div()
         .relative()
         .w(px(156.))
@@ -169,7 +165,7 @@ pub fn media_card(
     if let Some(play_cb) = on_play {
         cover = cover.child(
             div()
-                .id(play_id)
+                .id("card-play")
                 .absolute()
                 .bottom_2()
                 .right_2()
@@ -179,7 +175,7 @@ pub fn media_card(
                 .bg(c(ACCENT))
                 .hover(|s| s.bg(c(ACCENT_HOVER)))
                 .opacity(0.0)
-                .group_hover(group_name.clone(), |s| s.opacity(1.0))
+                .group_hover("media-card", |s| s.opacity(1.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -193,8 +189,8 @@ pub fn media_card(
     }
 
     div()
-        .id(el_id)
-        .group(group_name)
+        .id(id)
+        .group("media-card")
         .w(px(172.))
         .p_2()
         .rounded(px(10.))
@@ -232,7 +228,7 @@ pub fn media_card(
 
 #[allow(clippy::too_many_arguments)]
 pub fn track_row(
-    id_prefix: &str,
+    id_prefix: &'static str,
     row_index: usize,
     track: &Track,
     artwork_path: Option<Arc<Path>>,
@@ -248,13 +244,12 @@ pub fn track_row(
     on_open_album: Option<ClickCallback>,
 ) -> AnyElement {
     let index_num = if track.track_number > 0 && !show_album_col {
-        track.track_number.to_string()
+        format_row_index_shared(track.track_number)
     } else {
-        (row_index + 1).to_string()
+        format_row_index_shared((row_index + 1) as u32)
     };
 
-    let row_group: SharedString = format!("{id_prefix}-grp-{row_index}").into();
-    let duration_text = format_duration_secs(track.duration_secs());
+    let duration_text = format_duration_shared(track.duration_secs());
     let title = track.title.clone();
     let artist = track.artist.clone();
     let album = track.album.clone();
@@ -265,10 +260,10 @@ pub fn track_row(
         .items_center()
         .gap_1()
         .opacity(0.0)
-        .group_hover(row_group.clone(), |s| s.opacity(1.0))
+        .group_hover("track-row", |s| s.opacity(1.0))
         .child(
             div()
-                .id((SharedString::from(format!("{id_prefix}-next")), row_index))
+                .id("next")
                 .px_2()
                 .py(px(3.))
                 .rounded(px(6.))
@@ -285,7 +280,7 @@ pub fn track_row(
         )
         .child(
             div()
-                .id((SharedString::from(format!("{id_prefix}-later")), row_index))
+                .id("later")
                 .px_2()
                 .py(px(3.))
                 .rounded(px(6.))
@@ -304,7 +299,7 @@ pub fn track_row(
     if let Some(on_add) = on_add_library {
         hover_actions = hover_actions.child(
             div()
-                .id((SharedString::from(format!("{id_prefix}-lib")), row_index))
+                .id("lib")
                 .px_2()
                 .py(px(3.))
                 .rounded(px(6.))
@@ -349,7 +344,7 @@ pub fn track_row(
     );
 
     let mut play_region = div()
-        .id((SharedString::from(format!("{id_prefix}-play")), row_index))
+        .id("play")
         .flex_1()
         .min_w_0()
         .flex()
@@ -414,7 +409,7 @@ pub fn track_row(
 
     let artist_el: AnyElement = if let Some(open_artist) = on_open_artist {
         div()
-            .id((SharedString::from(format!("{id_prefix}-art")), row_index))
+            .id("art")
             .min_w_0()
             .max_w_full()
             .truncate()
@@ -459,7 +454,7 @@ pub fn track_row(
     if show_album_col {
         let album_el: AnyElement = if let Some(open_album) = on_open_album {
             div()
-                .id((SharedString::from(format!("{id_prefix}-alb")), row_index))
+                .id("alb")
                 .min_w_0()
                 .max_w_full()
                 .truncate()
@@ -496,7 +491,8 @@ pub fn track_row(
     }
 
     div()
-        .group(row_group)
+        .id((SharedString::new_static(id_prefix), row_index))
+        .group("track-row")
         .w_full()
         .h(px(54.))
         .px_3()

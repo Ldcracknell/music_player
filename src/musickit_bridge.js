@@ -62,6 +62,8 @@
     return s.length >= 4 ? s.slice(0, 4) : s;
   };
 
+  const ALBUM_URL_RE = /\/album\/[^/]+\/(\d+)/;
+
   const serializeTrack = (item) => {
     if (!item) return null;
     const attrs = item.attributes || {};
@@ -91,17 +93,15 @@
           : Math.round(item.playbackDuration * 1000);
     }
 
-    let urlAlbumId = null;
-    if (typeof attrs.url === 'string') {
-      const m = attrs.url.match(/\/album\/[^/]+\/(\d+)/);
-      if (m) urlAlbumId = m[1];
-    }
-
-    const albumId =
+    let albumId =
       item.relationships?.albums?.data?.[0]?.id ||
       attrs.albumId ||
-      urlAlbumId ||
       null;
+    if (!albumId && typeof attrs.url === 'string') {
+      const m = ALBUM_URL_RE.exec(attrs.url);
+      if (m) albumId = m[1];
+    }
+
     const artistId =
       item.relationships?.artists?.data?.[0]?.id ||
       attrs.artistId ||
@@ -202,16 +202,31 @@
     }
   };
 
-  const getQueueItems = (mk) => {
+  let queueDirty = true;
+  let lastQueueSig = '';
+
+  const rawQueueItems = (mk) => {
     try {
       const items = mk?.queue?.items || mk?._queue?.items || [];
-      return Array.isArray(items) ? items.map(serializeTrack).filter(Boolean) : [];
+      return Array.isArray(items) ? items : [];
     } catch (_) {
       return [];
     }
   };
 
-  const getSnapshot = () => {
+  const computeQueueSig = (items) => {
+    if (!items.length) return '0';
+    const first = items[0]?.id || items[0]?.attributes?.playParams?.id || '';
+    const last = items[items.length - 1]?.id || items[items.length - 1]?.attributes?.playParams?.id || '';
+    return `${items.length}:${first}:${last}`;
+  };
+
+  const getQueueItems = (mk) => {
+    const items = rawQueueItems(mk);
+    return items.length ? items.map(serializeTrack).filter(Boolean) : [];
+  };
+
+  const getSnapshot = (forceQueue = false) => {
     const mk = getMk();
     if (!mk) {
       return {
@@ -222,9 +237,16 @@
         snapshot: null,
       };
     }
-    const queue = getQueueItems(mk);
-    const pos = Number(mk.queue?.position ?? mk._queue?.position ?? 0);
-    const nowPlaying = serializeTrack(mk.nowPlayingItem) || queue[pos] || null;
+    const items = rawQueueItems(mk);
+    const pos = Math.max(0, Number(mk.queue?.position ?? mk._queue?.position ?? 0));
+    const includeQueue = forceQueue || queueDirty;
+    let queue = [];
+    if (includeQueue) {
+      queue = items.length ? items.map(serializeTrack).filter(Boolean) : [];
+      queueDirty = false;
+      lastQueueSig = computeQueueSig(items);
+    }
+    const nowPlaying = serializeTrack(mk.nowPlayingItem) || (includeQueue ? queue[pos] : serializeTrack(items[pos])) || null;
     const dur = Number(mk.currentPlaybackDuration || 0);
     const cur = Number(mk.currentPlaybackTime || 0);
     return {
@@ -241,13 +263,43 @@
         shuffle: Number(mk.shuffleMode) === 1 ? 'songs' : 'off',
         repeat: Number(mk.repeatMode) === 1 ? 'one' : Number(mk.repeatMode) === 2 ? 'all' : 'none',
         queue,
-        queue_position: Math.max(0, pos),
+        queue_position: pos,
+        queue_changed: includeQueue,
       },
     };
   };
 
   let lastTimeEmitMs = 0;
+  let lastEmittedCur = 0;
   let snapshotQueued = false;
+  let transientTimer = null;
+  let lastAuthKey = '';
+  let cachedRecsData = null;
+  let cachedRecsAt = 0;
+  let cachedRecsInFlight = null;
+  let cachedRecsTimer = null;
+
+  const clearRecsCache = () => {
+    cachedRecsData = null;
+    cachedRecsAt = 0;
+    if (cachedRecsTimer !== null) {
+      clearTimeout(cachedRecsTimer);
+      cachedRecsTimer = null;
+    }
+  };
+
+  const emitSnapshotNow = (forceQueue = false) => {
+    if (transientTimer !== null) {
+      clearTimeout(transientTimer);
+      transientTimer = null;
+    }
+    snapshotQueued = false;
+    const s = getSnapshot(forceQueue);
+    if (s.snapshot) {
+      emit({ type: 'snapshot', snapshot: s.snapshot });
+    }
+  };
+
   const bindEvents = () => {
     const mk = getMk();
     const events = window.MusicKit?.Events;
@@ -255,22 +307,55 @@
     mk.__gpuiEventsBound = true;
 
     const scheduleEmitSnapshot = () => {
+      if (transientTimer !== null) {
+        clearTimeout(transientTimer);
+        transientTimer = null;
+      }
       if (snapshotQueued) return;
       snapshotQueued = true;
       queueMicrotask(() => {
+        if (!snapshotQueued) return;
         snapshotQueued = false;
-        const s = getSnapshot();
-        if (s.snapshot) {
-          emit({ type: 'snapshot', snapshot: s.snapshot });
-        }
+        emitSnapshotNow(false);
       });
     };
 
+    const onPlaybackStateChange = () => {
+      const st = Number(mk.playbackState);
+      if (st === 1 || st === 8 || st === 9) {
+        if (snapshotQueued || transientTimer !== null) return;
+        transientTimer = setTimeout(() => {
+          transientTimer = null;
+          emitSnapshotNow(false);
+        }, 25);
+      } else {
+        scheduleEmitSnapshot();
+      }
+    };
+
+    if (events.playbackStateDidChange) {
+      mk.addEventListener(events.playbackStateDidChange, onPlaybackStateChange);
+    }
+
+    if (events.queueItemsDidChange) {
+      mk.addEventListener(events.queueItemsDidChange, () => {
+        queueDirty = true;
+        scheduleEmitSnapshot();
+      });
+    }
+
+    if (events.queuePositionDidChange) {
+      mk.addEventListener(events.queuePositionDidChange, () => {
+        const sig = computeQueueSig(rawQueueItems(mk));
+        if (sig !== lastQueueSig) {
+          queueDirty = true;
+        }
+        scheduleEmitSnapshot();
+      });
+    }
+
     for (const evName of [
-      events.playbackStateDidChange,
       events.nowPlayingItemDidChange,
-      events.queueItemsDidChange,
-      events.queuePositionDidChange,
       events.shuffleModeDidChange,
       events.repeatModeDidChange,
     ]) {
@@ -289,13 +374,17 @@
     if (events.playbackTimeDidChange) {
       mk.addEventListener(events.playbackTimeDidChange, () => {
         const now = performance.now();
-        if (now - lastTimeEmitMs < 240) return;
-        lastTimeEmitMs = now;
         const cur = Number(mk.currentPlaybackTime || 0);
+        const dtMs = now - lastTimeEmitMs;
+        const expectedCur = lastEmittedCur + dtMs / 1000;
+        const jumped = lastTimeEmitMs > 0 && Math.abs(cur - expectedCur) > 0.5;
+        if (!jumped && dtMs < 1000) return;
+        lastTimeEmitMs = now;
+        lastEmittedCur = Number.isFinite(cur) ? cur : 0;
         const dur = Number(mk.currentPlaybackDuration || 0);
         emit({
           type: 'time',
-          current_time_secs: Number.isFinite(cur) ? cur : 0,
+          current_time_secs: lastEmittedCur,
           duration_secs: Number.isFinite(dur) ? dur : 0,
           seeked: false,
         });
@@ -306,14 +395,32 @@
       mk.addEventListener(events.playbackDurationDidChange, () => {
         const cur = Number(mk.currentPlaybackTime || 0);
         const dur = Number(mk.currentPlaybackDuration || 0);
+        lastTimeEmitMs = performance.now();
+        lastEmittedCur = Number.isFinite(cur) ? cur : 0;
         emit({
           type: 'time',
-          current_time_secs: Number.isFinite(cur) ? cur : 0,
+          current_time_secs: lastEmittedCur,
           duration_secs: Number.isFinite(dur) ? dur : 0,
           seeked: false,
         });
       });
     }
+
+    const onAuthChange = () => {
+      clearRecsCache();
+      const isAuth = Boolean(mk.isAuthorized);
+      const sf = getStorefront(mk);
+      const prev = Boolean(mk.previewOnly);
+      const key = `${isAuth}:${sf}:${prev}`;
+      if (key === lastAuthKey) return;
+      lastAuthKey = key;
+      emit({
+        type: 'auth',
+        is_authorized: isAuth,
+        storefront_id: sf,
+        preview_only: prev,
+      });
+    };
 
     for (const authEv of [
       events.authorizationStatusDidChange,
@@ -321,16 +428,7 @@
       events.authReflectionDidComplete,
     ]) {
       if (authEv) {
-        mk.addEventListener(authEv, () => {
-          cachedRecsData = null;
-          cachedRecsAt = 0;
-          emit({
-            type: 'auth',
-            is_authorized: Boolean(mk.isAuthorized),
-            storefront_id: getStorefront(mk),
-            preview_only: Boolean(mk.previewOnly),
-          });
-        });
+        mk.addEventListener(authEv, onAuthChange);
       }
     }
 
@@ -355,10 +453,6 @@
     return await mk.api.music(path, query);
   };
 
-  let cachedRecsData = null;
-  let cachedRecsAt = 0;
-  let cachedRecsInFlight = null;
-
   const getRecommendations = async (force = false) => {
     const now = Date.now();
     if (!force && cachedRecsData && now - cachedRecsAt < 30000) {
@@ -373,6 +467,8 @@
         const data = res?.data?.data || [];
         cachedRecsData = data;
         cachedRecsAt = Date.now();
+        if (cachedRecsTimer !== null) clearTimeout(cachedRecsTimer);
+        cachedRecsTimer = setTimeout(clearRecsCache, 30000);
         return data;
       } finally {
         cachedRecsInFlight = null;
@@ -400,9 +496,14 @@
 
     const firstItems = firstRes?.data?.data || [];
     if (!Array.isArray(firstItems) || firstItems.length === 0) return [];
-    const results = firstItems.map(mapper).filter(Boolean);
+    const results = [];
+    for (const item of firstItems) {
+      if (results.length >= maxItems) break;
+      const mapped = mapper(item);
+      if (mapped) results.push(mapped);
+    }
     if (!firstRes?.data?.next || firstItems.length < limit || results.length >= maxItems) {
-      return results.slice(0, maxItems);
+      return results;
     }
 
     const total = Number(firstRes?.data?.meta?.total || 0);
@@ -420,12 +521,13 @@
         );
         for (const page of pages) {
           for (const item of page?.data?.data || []) {
+            if (results.length >= maxItems) break;
             const mapped = mapper(item);
             if (mapped) results.push(mapped);
           }
         }
       }
-      return results.slice(0, maxItems);
+      return results;
     }
 
     let offset = firstItems.length;
@@ -434,17 +536,23 @@
       const items = res?.data?.data;
       if (!Array.isArray(items) || items.length === 0) break;
       for (const item of items) {
+        if (results.length >= maxItems) break;
         const mapped = mapper(item);
         if (mapped) results.push(mapped);
       }
       if (!res?.data?.next || items.length < limit) break;
       offset += items.length;
     }
-    return results.slice(0, maxItems);
+    return results;
   };
 
   const paginateRelNext = async (initialItems, initialNext, mapper, maxItems = 1000) => {
-    const out = initialItems.map(mapper).filter(Boolean);
+    const out = [];
+    for (const item of initialItems) {
+      if (out.length >= maxItems) break;
+      const mapped = mapper(item);
+      if (mapped) out.push(mapped);
+    }
     let nextUrl = initialNext || null;
     while (nextUrl && out.length < maxItems) {
       try {
@@ -452,6 +560,7 @@
         const items = res?.data?.data || [];
         if (!Array.isArray(items) || items.length === 0) break;
         for (const item of items) {
+          if (out.length >= maxItems) break;
           const mapped = mapper(item);
           if (mapped) out.push(mapped);
         }
@@ -460,7 +569,7 @@
         break;
       }
     }
-    return out.slice(0, maxItems);
+    return out;
   };
 
   const checkWidevine = async () => {
@@ -480,9 +589,32 @@
   window.__gpuiAm = {
     getSnapshot,
     checkWidevine,
+    pruneSpaDom: () => {
+      try {
+        for (const el of document.querySelectorAll('main, nav, header, footer, aside, img, video, picture, source, svg, style, link[rel="stylesheet"]')) {
+          if (el.querySelector && el.querySelector('audio')) continue;
+          el.remove();
+        }
+      } catch (_) {}
+    },
     ensureBound: () => {
       bindEvents();
-      return getSnapshot();
+      return getSnapshot(true);
+    },
+    initSession: (opts) => {
+      const mk = getMk();
+      if (!mk) return getSnapshot(false);
+      if (opts && typeof opts.volume === 'number' && Number.isFinite(opts.volume)) {
+        mk.volume = Math.max(0, Math.min(1, opts.volume));
+      }
+      if (opts && typeof opts.shuffle === 'boolean') {
+        mk.shuffleMode = opts.shuffle ? 1 : 0;
+      }
+      if (opts && typeof opts.repeat === 'string') {
+        mk.repeatMode = opts.repeat === 'one' ? 1 : opts.repeat === 'all' ? 2 : 0;
+      }
+      bindEvents();
+      return getSnapshot(true);
     },
 
     applySavedAuth(token, storefrontId) {
@@ -501,19 +633,21 @@
           }
         }
       }
-      return getSnapshot();
+      return getSnapshot(false);
     },
 
     async playTracks(playIds, startIndex = 0, shuffle = null) {
       const mk = getMk();
       if (!mk) throw new Error('MusicKit not ready');
       if (!Array.isArray(playIds) || playIds.length === 0) {
-        return getSnapshot().snapshot;
+        emitSnapshotNow(false);
+        return null;
       }
       if (shuffle !== null && shuffle !== undefined) {
         mk.shuffleMode = shuffle ? 1 : 0;
       }
       const clampedStart = Math.max(0, Math.min(Number(startIndex) || 0, playIds.length - 1));
+      queueDirty = true;
       await mk.setQueue({
         songs: playIds,
         startWith: clampedStart,
@@ -527,7 +661,8 @@
           throw err;
         }
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(true);
+      return null;
     },
 
     async playContainer(kind, id, shuffle = null) {
@@ -536,6 +671,7 @@
       if (shuffle !== null && shuffle !== undefined) {
         mk.shuffleMode = shuffle ? 1 : 0;
       }
+      queueDirty = true;
       await mk.setQueue({
         [kind]: id,
         startPlaying: true,
@@ -548,7 +684,8 @@
           throw err;
         }
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(true);
+      return null;
     },
 
     async togglePlayPause() {
@@ -560,21 +697,24 @@
       } else {
         await mk.play();
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async play() {
       const mk = getMk();
       if (!mk) return null;
       await mk.play();
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async pause() {
       const mk = getMk();
       if (!mk) return null;
       await mk.pause();
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async stop() {
@@ -582,14 +722,16 @@
       if (!mk) return null;
       if (typeof mk.stop === 'function') await mk.stop();
       else await mk.pause();
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async next() {
       const mk = getMk();
       if (!mk) return null;
       await mk.skipToNextItem();
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async previous() {
@@ -598,13 +740,15 @@
       const pos = Number(mk.queue?.position ?? mk._queue?.position ?? 0);
       if (Number(mk.currentPlaybackTime || 0) > 3.0 || (pos <= 0 && Number(mk.repeatMode) !== 2)) {
         await mk.seekToTime(0);
-        lastTimeEmitMs = 0;
+        lastTimeEmitMs = performance.now();
+        lastEmittedCur = 0;
         const dur = Number(mk.currentPlaybackDuration || 0);
         emit({ type: 'time', current_time_secs: 0, duration_secs: Number.isFinite(dur) ? dur : 0, seeked: true });
       } else {
         await mk.skipToPreviousItem();
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async seek(secs) {
@@ -615,15 +759,16 @@
       if (Number.isFinite(dur) && dur > 0) {
         target = Math.min(target, Math.max(0, dur - 0.1));
       }
-      lastTimeEmitMs = 0;
       await mk.seekToTime(target);
+      lastTimeEmitMs = performance.now();
+      lastEmittedCur = target;
       emit({
         type: 'time',
         current_time_secs: target,
         duration_secs: Number.isFinite(dur) ? dur : 0,
         seeked: true,
       });
-      return getSnapshot().snapshot;
+      return null;
     },
 
     async setVolume(vol) {
@@ -637,15 +782,19 @@
     async toggleShuffle() {
       const mk = getMk();
       if (!mk) return null;
+      queueDirty = true;
       mk.shuffleMode = Number(mk.shuffleMode) === 1 ? 0 : 1;
-      return getSnapshot().snapshot;
+      emitSnapshotNow(true);
+      return null;
     },
 
     async setShuffle(on) {
       const mk = getMk();
       if (!mk) return null;
+      queueDirty = true;
       mk.shuffleMode = on ? 1 : 0;
-      return getSnapshot().snapshot;
+      emitSnapshotNow(true);
+      return null;
     },
 
     async cycleRepeat() {
@@ -653,14 +802,16 @@
       if (!mk) return null;
       const cur = Number(mk.repeatMode || 0);
       mk.repeatMode = cur === 0 ? 2 : cur === 2 ? 1 : 0;
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async setRepeat(modeStr) {
       const mk = getMk();
       if (!mk) return null;
       mk.repeatMode = modeStr === 'one' ? 1 : modeStr === 'all' ? 2 : 0;
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async playAt(index) {
@@ -671,31 +822,36 @@
       } else if (typeof mk.changeToMediaAtIndex === 'function') {
         await mk.changeToMediaAtIndex(index);
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(false);
+      return null;
     },
 
     async playNext(playId) {
       const mk = getMk();
       if (!mk) return null;
-      const items = mk?.queue?.items || mk?._queue?.items || [];
-      if (!Array.isArray(items) || items.length === 0) {
+      queueDirty = true;
+      const items = rawQueueItems(mk);
+      if (items.length === 0) {
         await mk.setQueue({ songs: [playId], startPlaying: true });
       } else {
         await mk.playNext({ song: playId });
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(true);
+      return null;
     },
 
     async playLater(playId) {
       const mk = getMk();
       if (!mk) return null;
-      const items = mk?.queue?.items || mk?._queue?.items || [];
-      if (!Array.isArray(items) || items.length === 0) {
+      queueDirty = true;
+      const items = rawQueueItems(mk);
+      if (items.length === 0) {
         await mk.setQueue({ songs: [playId], startPlaying: true });
       } else {
         await mk.playLater({ song: playId });
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(true);
+      return null;
     },
 
     async removeFromQueue(index) {
@@ -703,12 +859,20 @@
       if (!mk) return null;
       const idx = Number(index);
       if (Number.isInteger(idx) && idx >= 0) {
+        queueDirty = true;
         if (typeof mk.queue?.remove === 'function') {
           await mk.queue.remove(idx);
         } else {
-          const items = getQueueItems(mk);
-          if (idx < items.length) {
-            const remaining = items.filter((_, i) => i !== idx).map((t) => t.play_id).filter(Boolean);
+          const raw = rawQueueItems(mk);
+          if (idx < raw.length) {
+            const remaining = [];
+            for (let i = 0; i < raw.length; i++) {
+              if (i === idx) continue;
+              const it = raw[i];
+              const pp = it?.attributes?.playParams || it?.playParams;
+              const pid = pp?.id || pp?.catalogId || it?.id;
+              if (pid) remaining.push(String(pid));
+            }
             const curPos = Number(mk.queue?.position ?? mk._queue?.position ?? 0);
             const nextPos = idx < curPos
               ? Math.max(0, curPos - 1)
@@ -726,12 +890,14 @@
           }
         }
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(true);
+      return null;
     },
 
     async clearQueue() {
       const mk = getMk();
       if (!mk) return null;
+      queueDirty = true;
       if (typeof mk.stop === 'function') {
         try { await mk.stop(); } catch (_) {}
       } else {
@@ -742,7 +908,8 @@
       } else {
         await mk.setQueue({ songs: [], startPlaying: false }).catch(() => {});
       }
-      return getSnapshot().snapshot;
+      emitSnapshotNow(true);
+      return null;
     },
 
     async search(term) {
@@ -877,10 +1044,11 @@
         };
       }
 
-      const dateSortDesc = (a, b) =>
-        String(b.release_date || b.release_year || '').localeCompare(
-          String(a.release_date || a.release_year || '')
-        );
+      const dateSortDesc = (a, b) => {
+        const ka = a.release_date || a.release_year || '';
+        const kb = b.release_date || b.release_year || '';
+        return kb < ka ? -1 : kb > ka ? 1 : 0;
+      };
 
       const recs = await getRecommendations(Boolean(force));
       const forYou = [];
@@ -1086,70 +1254,71 @@
         const item = res?.data?.data?.[0];
         if (!item) throw new Error('Artist not found');
         const artist = serializeArtist(item);
-        let albums = await paginateRelNext(
-          item.relationships?.albums?.data || [],
-          item.relationships?.albums?.next,
-          serializeAlbum,
-          200
-        );
-        if (albums.length === 0) {
-          try {
-            const alRes = await apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}/albums`, { limit: 100 });
-            albums = await paginateRelNext(
-              alRes?.data?.data || [],
-              alRes?.data?.next,
-              serializeAlbum,
-              200
-            );
-          } catch (_) {}
+        const relAlbums = item.relationships?.albums?.data || [];
+        const relAlbumsNext = item.relationships?.albums?.next;
+
+        const needFallbackAlbums = relAlbums.length === 0;
+        let catalogId = artist.catalog_id;
+
+        const [albumsInit, resolvedCat] = await Promise.all([
+          paginateRelNext(relAlbums, relAlbumsNext, serializeAlbum, 200),
+          catalogId
+            ? Promise.resolve(catalogId)
+            : apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}/catalog`)
+                .then((catRes) => catRes?.data?.data?.[0] || null)
+                .catch(() => null),
+        ]);
+
+        let albums = albumsInit;
+        if (!catalogId && resolvedCat && typeof resolvedCat === 'object' && resolvedCat.id) {
+          catalogId = String(resolvedCat.id);
+          artist.catalog_id = catalogId;
+          if (!artist.artwork_url) {
+            artist.artwork_url = extractArtworkUrl(resolvedCat?.attributes?.artwork);
+          }
         }
 
-        let catalogId = artist.catalog_id;
-        if (!catalogId) {
-          try {
-            const catRes = await apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}/catalog`);
-            const catItem = catRes?.data?.data?.[0];
-            if (catItem?.id) {
-              catalogId = String(catItem.id);
-              artist.catalog_id = catalogId;
-              if (!artist.artwork_url) {
-                artist.artwork_url = extractArtworkUrl(catItem?.attributes?.artwork);
-              }
-            }
-          } catch (_) {}
+        const [fallbackRes, catArtistRes] = await Promise.all([
+          needFallbackAlbums && albums.length === 0
+            ? apiGet(`/v1/me/library/artists/${encodeURIComponent(id)}/albums`, { limit: 100 })
+                .then((alRes) => paginateRelNext(alRes?.data?.data || [], alRes?.data?.next, serializeAlbum, 200))
+                .catch(() => [])
+            : Promise.resolve(null),
+          catalogId
+            ? apiGet(`/v1/catalog/${sf}/artists/${encodeURIComponent(catalogId)}`, {
+                include: 'albums',
+                views: 'top-songs',
+              }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        if (Array.isArray(fallbackRes) && fallbackRes.length > 0) {
+          albums = fallbackRes;
         }
 
         let top_songs = [];
-        if (catalogId) {
-          try {
-            const catRes = await apiGet(`/v1/catalog/${sf}/artists/${encodeURIComponent(catalogId)}`, {
-              include: 'albums',
-              views: 'top-songs',
-            });
-            const catItem = catRes?.data?.data?.[0];
-            if (catItem) {
-              if (!artist.artwork_url) {
-                artist.artwork_url = extractArtworkUrl(catItem?.attributes?.artwork);
-              }
-              top_songs = (catItem.views?.['top-songs']?.data || []).map(serializeTrack).filter(Boolean);
-              const catAlbums = await paginateRelNext(
-                catItem.relationships?.albums?.data || [],
-                catItem.relationships?.albums?.next,
-                serializeAlbum,
-                150
-              );
-              const seenKeys = new Set(
-                albums.map((a) => `${a.catalog_id || a.id}:${a.name.toLowerCase()}`)
-              );
-              for (const ca of catAlbums) {
-                const key = `${ca.catalog_id || ca.id}:${ca.name.toLowerCase()}`;
-                if (!seenKeys.has(key)) {
-                  seenKeys.add(key);
-                  albums.push(ca);
-                }
-              }
+        const catItem = catArtistRes?.data?.data?.[0];
+        if (catItem) {
+          if (!artist.artwork_url) {
+            artist.artwork_url = extractArtworkUrl(catItem?.attributes?.artwork);
+          }
+          top_songs = (catItem.views?.['top-songs']?.data || []).map(serializeTrack).filter(Boolean);
+          const catAlbums = await paginateRelNext(
+            catItem.relationships?.albums?.data || [],
+            catItem.relationships?.albums?.next,
+            serializeAlbum,
+            150
+          );
+          const seenKeys = new Set(
+            albums.map((a) => `${a.catalog_id || a.id}:${a.name.toLowerCase()}`)
+          );
+          for (const ca of catAlbums) {
+            const key = `${ca.catalog_id || ca.id}:${ca.name.toLowerCase()}`;
+            if (!seenKeys.has(key)) {
+              seenKeys.add(key);
+              albums.push(ca);
             }
-          } catch (_) {}
+          }
         }
 
         return { kind: 'artist', artist, top_songs, albums };
@@ -1217,6 +1386,8 @@
 
     async signOut() {
       const mk = getMk();
+      clearRecsCache();
+      lastAuthKey = '';
       if (mk && typeof mk.unauthorize === 'function') {
         await mk.unauthorize();
       }

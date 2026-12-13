@@ -1,9 +1,10 @@
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use gpui::SharedString;
 use mpris_server::zbus::{self, fdo};
 use mpris_server::{
     LoopStatus, Metadata, PlaybackRate, PlaybackStatus, PlayerInterface, Property, RootInterface,
@@ -16,11 +17,39 @@ use crate::model::{
     BackendCommand, PlaybackSnapshot, PlaybackState, RepeatMode, Track, artwork_url_for_size,
 };
 
-#[derive(Debug, Clone, Default)]
+const TRACK_ID_PREFIX: &str = "/org/mpris/MediaPlayer2/Track/";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MprisTrack {
+    play_id: SharedString,
+    track_id: TrackId,
+    title: SharedString,
+    artist: SharedString,
+    album: SharedString,
+    track_number: u32,
+    duration_ms: u64,
+}
+
+impl MprisTrack {
+    fn from_track(track: &Track) -> Self {
+        let play_id_str = track.effective_play_id();
+        Self {
+            play_id: SharedString::from(play_id_str.to_string()),
+            track_id: sanitize_track_id(play_id_str),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            track_number: track.track_number,
+            duration_ms: track.duration_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct MprisState {
     state: PlaybackState,
     stable_playing: bool,
-    now_playing: Option<Track>,
+    now_playing: Option<Arc<MprisTrack>>,
     current_time_secs: f64,
     duration_secs: f64,
     volume: f64,
@@ -29,16 +58,40 @@ struct MprisState {
     queue_len: usize,
     queue_position: usize,
     updated_at: Option<Instant>,
-    artwork_uri: Option<String>,
+    artwork_uri: Option<Arc<str>>,
+    last_artwork_path: Option<PathBuf>,
+    cached_metadata: Metadata,
+}
+
+impl Default for MprisState {
+    fn default() -> Self {
+        Self {
+            state: PlaybackState::None,
+            stable_playing: false,
+            now_playing: None,
+            current_time_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 0.75,
+            shuffle: false,
+            repeat: RepeatMode::None,
+            queue_len: 0,
+            queue_position: 0,
+            updated_at: None,
+            artwork_uri: None,
+            last_artwork_path: None,
+            cached_metadata: Metadata::builder().trackid(TrackId::NO_TRACK).build(),
+        }
+    }
 }
 
 impl MprisState {
-    fn interpolated_position_secs(&self) -> f64 {
+    #[inline]
+    fn interpolated_position_secs_at(&self, now: Instant) -> f64 {
         let mut pos = self.current_time_secs;
         if self.state.is_playing()
             && let Some(updated_at) = self.updated_at
         {
-            pos += updated_at.elapsed().as_secs_f64();
+            pos += now.saturating_duration_since(updated_at).as_secs_f64();
         }
         if self.duration_secs > 0.0 {
             pos.clamp(0.0, self.duration_secs)
@@ -47,11 +100,28 @@ impl MprisState {
         }
     }
 
+    fn interpolated_position_secs(&self) -> f64 {
+        self.interpolated_position_secs_at(Instant::now())
+    }
+
     fn current_track_id(&self) -> TrackId {
         self.now_playing
             .as_ref()
-            .map(|t| sanitize_track_id(t.effective_play_id()))
+            .map(|t| t.track_id.clone())
             .unwrap_or(TrackId::NO_TRACK)
+    }
+
+    fn effective_duration_ms(&self) -> i64 {
+        self.now_playing
+            .as_ref()
+            .map(|t| {
+                if t.duration_ms > 0 {
+                    t.duration_ms as i64
+                } else {
+                    (self.duration_secs * 1000.0).max(0.0) as i64
+                }
+            })
+            .unwrap_or(0)
     }
 
     fn capabilities(&self) -> (bool, bool, bool, bool, bool) {
@@ -63,6 +133,14 @@ impl MprisState {
         let can_pause = has_track;
         let can_seek = has_track && self.duration_secs > 0.0;
         (can_next, can_prev, can_play, can_pause, can_seek)
+    }
+
+    fn rebuild_metadata(&mut self) {
+        self.cached_metadata = build_metadata(
+            self.now_playing.as_deref(),
+            self.duration_secs,
+            self.artwork_uri.as_deref(),
+        );
     }
 }
 
@@ -89,12 +167,15 @@ pub fn path_to_file_uri(path: &Path) -> String {
 }
 
 fn sanitize_track_id(raw_id: &str) -> TrackId {
-    let clean: String = raw_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let suffix = if clean.is_empty() { "0" } else { clean.as_str() };
-    let path = format!("/org/mpris/MediaPlayer2/Track/{suffix}");
+    let mut path = String::with_capacity(TRACK_ID_PREFIX.len() + raw_id.len().max(1));
+    path.push_str(TRACK_ID_PREFIX);
+    if raw_id.is_empty() {
+        path.push('0');
+    } else {
+        for ch in raw_id.chars() {
+            path.push(if ch.is_ascii_alphanumeric() { ch } else { '_' });
+        }
+    }
     TrackId::try_from(path).unwrap_or(TrackId::NO_TRACK)
 }
 
@@ -124,22 +205,25 @@ fn loop_status_from_repeat(repeat: RepeatMode) -> LoopStatus {
     }
 }
 
-fn build_metadata(state: &MprisState) -> Metadata {
-    let Some(track) = &state.now_playing else {
+fn build_metadata(
+    track: Option<&MprisTrack>,
+    duration_secs: f64,
+    artwork_uri: Option<&str>,
+) -> Metadata {
+    let Some(track) = track else {
         return Metadata::builder().trackid(TrackId::NO_TRACK).build();
     };
-    let track_id = sanitize_track_id(track.effective_play_id());
     let len_ms = if track.duration_ms > 0 {
         track.duration_ms as i64
     } else {
-        (state.duration_secs * 1000.0).max(0.0) as i64
+        (duration_secs * 1000.0).max(0.0) as i64
     };
 
     let mut builder = Metadata::builder()
-        .trackid(track_id)
-        .title(track.title.clone())
-        .artist(vec![track.artist.clone()])
-        .album(track.album.clone());
+        .trackid(track.track_id.clone())
+        .title(track.title.as_ref())
+        .artist([track.artist.as_ref()])
+        .album(track.album.as_ref());
 
     if track.track_number > 0 {
         builder = builder.track_number(track.track_number.min(i32::MAX as u32) as i32);
@@ -147,8 +231,8 @@ fn build_metadata(state: &MprisState) -> Metadata {
     if len_ms > 0 {
         builder = builder.length(Time::from_millis(len_ms));
     }
-    if let Some(uri) = &state.artwork_uri {
-        builder = builder.art_url(uri.clone());
+    if let Some(uri) = artwork_uri {
+        builder = builder.art_url(uri);
     }
     builder.build()
 }
@@ -323,7 +407,7 @@ impl PlayerInterface for MprisPlayer {
             .state
             .read()
             .map_err(|_| fdo::Error::Failed("state lock poisoned".into()))?;
-        Ok(build_metadata(&guard))
+        Ok(guard.cached_metadata.clone())
     }
 
     async fn volume(&self) -> fdo::Result<Volume> {
@@ -389,8 +473,8 @@ pub struct MprisService {
     last_loop: LoopStatus,
     last_shuffle: bool,
     last_volume: f64,
-    last_track_key: Option<String>,
-    last_artwork_uri: Option<String>,
+    last_track_key: Option<SharedString>,
+    last_artwork_uri: Option<Arc<str>>,
     last_duration_ms: i64,
     last_caps: (bool, bool, bool, bool, bool),
 }
@@ -424,34 +508,23 @@ impl MprisService {
     }
 
     pub async fn update(&mut self, snapshot: &PlaybackSnapshot, artwork_path: Option<&Path>) {
-        let track_key = snapshot
+        let now = Instant::now();
+        let next_key = snapshot
             .now_playing
             .as_ref()
-            .map(|t| t.effective_play_id().to_string());
-        let track_changed = track_key != self.last_track_key;
-
-        let new_art_uri = if let Some(p) = artwork_path {
-            Some(path_to_file_uri(p))
-        } else if snapshot.now_playing.is_none() {
-            None
-        } else if track_changed {
-            snapshot
-                .now_playing
-                .as_ref()
-                .and_then(|t| t.artwork_url.as_deref())
-                .map(|url| artwork_url_for_size(url, 300))
-                .filter(|s| !s.is_empty())
-        } else {
-            self.last_artwork_uri.clone()
-        };
+            .map(|t| SharedString::from(t.effective_play_id().to_string()));
+        let track_changed = next_key != self.last_track_key;
 
         let mut seek_jump_target: Option<f64> = None;
-        let state_snapshot = {
+        let mut changed_props: Vec<Property> = Vec::new();
+        let mut next_art_uri_copy: Option<Arc<str>> = None;
+
+        {
             let Ok(mut guard) = self.state.write() else {
                 return;
             };
             if !track_changed && snapshot.now_playing.is_some() {
-                let expected = guard.interpolated_position_secs();
+                let expected = guard.interpolated_position_secs_at(now);
                 if (snapshot.current_time_secs - expected).abs() > 1.5 {
                     seek_jump_target = Some(snapshot.current_time_secs);
                 }
@@ -468,8 +541,34 @@ impl MprisService {
                 | PlaybackState::Seeking
                 | PlaybackState::Stalled => {}
             }
+
+            if let Some(p) = artwork_path {
+                if guard.last_artwork_path.as_deref() != Some(p) {
+                    guard.last_artwork_path = Some(p.to_path_buf());
+                    guard.artwork_uri = Some(Arc::from(path_to_file_uri(p)));
+                }
+            } else if snapshot.now_playing.is_none() {
+                guard.last_artwork_path = None;
+                guard.artwork_uri = None;
+            } else if track_changed {
+                guard.last_artwork_path = None;
+                guard.artwork_uri = snapshot
+                    .now_playing
+                    .as_ref()
+                    .and_then(|t| t.artwork_url.as_deref())
+                    .map(|url| artwork_url_for_size(url, 300))
+                    .filter(|s| !s.is_empty())
+                    .map(Arc::<str>::from);
+            }
+
+            if track_changed {
+                guard.now_playing = snapshot
+                    .now_playing
+                    .as_ref()
+                    .map(|t| Arc::new(MprisTrack::from_track(t)));
+            }
+
             guard.state = snapshot.state;
-            guard.now_playing = snapshot.now_playing.clone();
             guard.current_time_secs = snapshot.current_time_secs;
             guard.duration_secs = snapshot.duration_secs;
             guard.volume = snapshot.volume;
@@ -477,12 +576,76 @@ impl MprisService {
             guard.repeat = snapshot.repeat;
             guard.queue_len = snapshot.queue.len();
             guard.queue_position = snapshot.queue_position;
-            guard.updated_at = Some(Instant::now());
-            guard.artwork_uri = new_art_uri;
-            guard.clone()
-        };
+            guard.updated_at = Some(now);
 
-        self.emit_diff(&state_snapshot, track_key).await;
+            let duration_ms = guard.effective_duration_ms();
+            let art_changed = guard.artwork_uri != self.last_artwork_uri;
+            let meta_changed = track_changed
+                || art_changed
+                || (duration_ms - self.last_duration_ms).abs() >= 500
+                || ((duration_ms == 0) != (self.last_duration_ms == 0));
+
+            if meta_changed {
+                guard.rebuild_metadata();
+                next_art_uri_copy = guard.artwork_uri.clone();
+                changed_props.push(Property::Metadata(guard.cached_metadata.clone()));
+            }
+
+            let status = effective_playback_status(guard.state, guard.stable_playing);
+            if status != self.last_status {
+                self.last_status = status;
+                changed_props.push(Property::PlaybackStatus(status));
+            }
+
+            let loop_status = loop_status_from_repeat(guard.repeat);
+            if loop_status != self.last_loop {
+                self.last_loop = loop_status;
+                changed_props.push(Property::LoopStatus(loop_status));
+            }
+
+            if guard.shuffle != self.last_shuffle {
+                self.last_shuffle = guard.shuffle;
+                changed_props.push(Property::Shuffle(guard.shuffle));
+            }
+
+            if (guard.volume - self.last_volume).abs() >= 0.02
+                || ((guard.volume == 0.0 || guard.volume == 1.0)
+                    && (guard.volume - self.last_volume).abs() > 0.0001)
+            {
+                self.last_volume = guard.volume;
+                changed_props.push(Property::Volume(guard.volume));
+            }
+
+            let caps = guard.capabilities();
+            if caps.0 != self.last_caps.0 {
+                changed_props.push(Property::CanGoNext(caps.0));
+            }
+            if caps.1 != self.last_caps.1 {
+                changed_props.push(Property::CanGoPrevious(caps.1));
+            }
+            if caps.2 != self.last_caps.2 {
+                changed_props.push(Property::CanPlay(caps.2));
+            }
+            if caps.3 != self.last_caps.3 {
+                changed_props.push(Property::CanPause(caps.3));
+            }
+            if caps.4 != self.last_caps.4 {
+                changed_props.push(Property::CanSeek(caps.4));
+            }
+            self.last_caps = caps;
+
+            if meta_changed {
+                self.last_track_key = next_key;
+                self.last_artwork_uri = next_art_uri_copy;
+                self.last_duration_ms = duration_ms;
+            }
+        }
+
+        if !changed_props.is_empty()
+            && let Err(err) = self.server.properties_changed(changed_props).await
+        {
+            warn!("MPRIS properties_changed failed: {err}");
+        }
         if let Some(secs) = seek_jump_target {
             self.emit_seeked(secs).await;
         }
@@ -494,17 +657,20 @@ impl MprisService {
         duration_secs: f64,
         explicit_seek: bool,
     ) {
+        let now = Instant::now();
         let mut seeked_to: Option<f64> = if explicit_seek {
             Some(current_time_secs)
         } else {
             None
         };
-        let state_snapshot = {
+        let mut changed_props: Vec<Property> = Vec::new();
+
+        {
             let Ok(mut guard) = self.state.write() else {
                 return;
             };
             if !explicit_seek && guard.now_playing.is_some() {
-                let expected = guard.interpolated_position_secs();
+                let expected = guard.interpolated_position_secs_at(now);
                 if (current_time_secs - expected).abs() > 1.5 {
                     seeked_to = Some(current_time_secs);
                 }
@@ -513,15 +679,33 @@ impl MprisService {
             if duration_secs > 0.0 {
                 guard.duration_secs = duration_secs;
             }
-            guard.updated_at = Some(Instant::now());
-            guard.clone()
-        };
+            guard.updated_at = Some(now);
 
-        let track_key = state_snapshot
-            .now_playing
-            .as_ref()
-            .map(|t| t.effective_play_id().to_string());
-        self.emit_diff(&state_snapshot, track_key).await;
+            let can_seek = guard.capabilities().4;
+            if can_seek != self.last_caps.4 {
+                self.last_caps.4 = can_seek;
+                changed_props.push(Property::CanSeek(can_seek));
+            }
+
+            let duration_ms = guard.effective_duration_ms();
+            if guard
+                .now_playing
+                .as_ref()
+                .is_some_and(|t| t.duration_ms == 0)
+                && ((duration_ms - self.last_duration_ms).abs() >= 500
+                    || (duration_ms > 0 && self.last_duration_ms == 0))
+            {
+                self.last_duration_ms = duration_ms;
+                guard.rebuild_metadata();
+                changed_props.push(Property::Metadata(guard.cached_metadata.clone()));
+            }
+        }
+
+        if !changed_props.is_empty()
+            && let Err(err) = self.server.properties_changed(changed_props).await
+        {
+            warn!("MPRIS time properties_changed failed: {err}");
+        }
         if let Some(secs) = seeked_to {
             self.emit_seeked(secs).await;
         }
@@ -532,8 +716,8 @@ impl MprisService {
         if let Ok(mut guard) = self.state.write() {
             guard.volume = vol;
         }
-        if (vol - self.last_volume).abs() > 0.001
-            || ((vol == 0.0 || vol == 1.0) && self.last_volume != vol)
+        if (vol - self.last_volume).abs() >= 0.02
+            || ((vol == 0.0 || vol == 1.0) && (self.last_volume - vol).abs() > 0.0001)
         {
             self.last_volume = vol;
             if let Err(err) = self
@@ -547,105 +731,41 @@ impl MprisService {
     }
 
     pub async fn update_artwork(&mut self, track_play_id: &str, path: &Path) {
-        let state_snapshot = {
+        let meta = {
             let Ok(mut guard) = self.state.write() else {
                 return;
             };
             let matches = guard
                 .now_playing
                 .as_ref()
-                .is_some_and(|t| t.effective_play_id() == track_play_id);
-            if !matches {
+                .is_some_and(|t| t.play_id == track_play_id);
+            if !matches || guard.last_artwork_path.as_deref() == Some(path) {
                 return;
             }
-            guard.artwork_uri = Some(path_to_file_uri(path));
-            guard.clone()
+            guard.last_artwork_path = Some(path.to_path_buf());
+            let uri: Arc<str> = Arc::from(path_to_file_uri(path));
+            if guard.artwork_uri.as_ref() == Some(&uri) {
+                return;
+            }
+            guard.artwork_uri = Some(Arc::clone(&uri));
+            guard.rebuild_metadata();
+            self.last_artwork_uri = Some(uri);
+            guard.cached_metadata.clone()
         };
 
-        let track_key = state_snapshot
-            .now_playing
-            .as_ref()
-            .map(|t| t.effective_play_id().to_string());
-        self.emit_diff(&state_snapshot, track_key).await;
+        if let Err(err) = self
+            .server
+            .properties_changed([Property::Metadata(meta)])
+            .await
+        {
+            warn!("MPRIS artwork update failed: {err}");
+        }
     }
 
     pub async fn emit_seeked(&self, secs: f64) {
         let pos = Time::from_micros((secs.max(0.0) * 1_000_000.0) as i64);
         if let Err(err) = self.server.emit(Signal::Seeked { position: pos }).await {
             debug!("MPRIS Seeked emit failed: {err}");
-        }
-    }
-
-    async fn emit_diff(&mut self, state: &MprisState, track_key: Option<String>) {
-        let mut changed = Vec::new();
-        let status = effective_playback_status(state.state, state.stable_playing);
-        if status != self.last_status {
-            self.last_status = status;
-            changed.push(Property::PlaybackStatus(status));
-        }
-
-        let loop_status = loop_status_from_repeat(state.repeat);
-        if loop_status != self.last_loop {
-            self.last_loop = loop_status;
-            changed.push(Property::LoopStatus(loop_status));
-        }
-
-        if state.shuffle != self.last_shuffle {
-            self.last_shuffle = state.shuffle;
-            changed.push(Property::Shuffle(state.shuffle));
-        }
-
-        if (state.volume - self.last_volume).abs() > 0.001
-            || ((state.volume == 0.0 || state.volume == 1.0) && self.last_volume != state.volume)
-        {
-            self.last_volume = state.volume;
-            changed.push(Property::Volume(state.volume));
-        }
-
-        let caps = state.capabilities();
-        if caps.0 != self.last_caps.0 {
-            changed.push(Property::CanGoNext(caps.0));
-        }
-        if caps.1 != self.last_caps.1 {
-            changed.push(Property::CanGoPrevious(caps.1));
-        }
-        if caps.2 != self.last_caps.2 {
-            changed.push(Property::CanPlay(caps.2));
-        }
-        if caps.3 != self.last_caps.3 {
-            changed.push(Property::CanPause(caps.3));
-        }
-        if caps.4 != self.last_caps.4 {
-            changed.push(Property::CanSeek(caps.4));
-        }
-        self.last_caps = caps;
-
-        let duration_ms = state
-            .now_playing
-            .as_ref()
-            .map(|t| {
-                if t.duration_ms > 0 {
-                    t.duration_ms as i64
-                } else {
-                    (state.duration_secs * 1000.0).max(0.0) as i64
-                }
-            })
-            .unwrap_or(0);
-
-        if track_key != self.last_track_key
-            || state.artwork_uri != self.last_artwork_uri
-            || duration_ms != self.last_duration_ms
-        {
-            self.last_track_key = track_key;
-            self.last_artwork_uri = state.artwork_uri.clone();
-            self.last_duration_ms = duration_ms;
-            changed.push(Property::Metadata(build_metadata(state)));
-        }
-
-        if !changed.is_empty()
-            && let Err(err) = self.server.properties_changed(changed).await
-        {
-            warn!("MPRIS properties_changed failed: {err}");
         }
     }
 }
@@ -665,6 +785,33 @@ mod tests {
             path_to_file_uri(Path::new("/tmp/My Music/100% #1?café.jpg")),
             "file:///tmp/My%20Music/100%25%20%231%3Fcaf%C3%A9.jpg"
         );
+    }
+
+    #[test]
+    fn test_sanitize_track_id_and_mpris_track() {
+        assert_eq!(
+            sanitize_track_id("i.abc-123/xyz").as_str(),
+            "/org/mpris/MediaPlayer2/Track/i_abc_123_xyz"
+        );
+        assert_eq!(
+            sanitize_track_id("").as_str(),
+            "/org/mpris/MediaPlayer2/Track/0"
+        );
+        let t = Track {
+            id: "12345".into(),
+            play_id: "i.abc".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            track_number: 3,
+            duration_ms: 210_000,
+            ..Default::default()
+        };
+        let mt = MprisTrack::from_track(&t);
+        assert_eq!(mt.play_id, "i.abc");
+        assert_eq!(mt.track_id.as_str(), "/org/mpris/MediaPlayer2/Track/i_abc");
+        let meta = build_metadata(Some(&mt), 210.0, Some("file:///tmp/cover.jpg"));
+        assert_eq!(meta.title(), Some("Song"));
     }
 
     #[test]

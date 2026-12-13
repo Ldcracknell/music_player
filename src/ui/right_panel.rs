@@ -4,33 +4,32 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, point, px, rgba, uniform_list,
 };
 
-use crate::model::{BackendCommand, active_lyric_index, format_duration_secs};
+use crate::model::{BackendCommand, active_lyric_index, format_duration_shared};
 use crate::ui::components::artwork_view;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::theme::{
     ACCENT, ACCENT_SOFT, BG_ELEVATED, BG_SIDEBAR, BG_SURFACE, BG_SURFACE_HOVER, BORDER,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
-use crate::ui::{AppleMusicApp, RightPanelMode};
+use crate::ui::{AppleMusicApp, DirtyPanes, RightPanelMode};
 
 pub fn render_right_panel(
     app: &mut AppleMusicApp,
     mode: RightPanelMode,
+    last_lyric_scroll: &mut Option<(SharedString, Option<usize>)>,
     _window: &mut Window,
     cx: &mut Context<AppleMusicApp>,
 ) -> AnyElement {
     let body = match mode {
         RightPanelMode::Queue => render_queue(app, cx),
-        RightPanelMode::Lyrics => render_lyrics(app, cx),
+        RightPanelMode::Lyrics => render_lyrics(app, last_lyric_scroll, cx),
     };
 
     let tab_queue = render_tab_btn("panel-tab-queue", "Up Next", RightPanelMode::Queue, mode, cx);
     let tab_lyrics = render_tab_btn("panel-tab-lyrics", "Lyrics", RightPanelMode::Lyrics, mode, cx);
 
     div()
-        .w(px(320.))
-        .flex_none()
-        .h_full()
+        .size_full()
         .bg(c(BG_SIDEBAR))
         .border_l_1()
         .border_color(c(BORDER))
@@ -58,7 +57,11 @@ pub fn render_right_panel(
                         .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.right_panel = None;
-                            cx.notify();
+                            this.persist_ui_prefs();
+                            this.notify_panes(
+                                DirtyPanes::ROOT | DirtyPanes::MAIN | DirtyPanes::PLAYER_BAR,
+                                cx,
+                            );
                         }))
                         .child(icon(Icon::X, 15.0, c(TEXT_MUTED))),
                 ),
@@ -95,7 +98,8 @@ fn render_tab_btn(
         .text_color(if active { c(ACCENT) } else { c(TEXT_SECONDARY) })
         .on_click(cx.listener(move |this, _ev, _window, cx| {
             this.right_panel = Some(target);
-            cx.notify();
+            this.persist_ui_prefs();
+            this.notify_panes(DirtyPanes::RIGHT_PANEL | DirtyPanes::PLAYER_BAR, cx);
         }))
         .child(label)
 }
@@ -114,12 +118,7 @@ fn render_queue(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> Any
             .into_any_element();
     }
 
-    let total_secs: f64 = app
-        .playback
-        .queue
-        .iter()
-        .map(|t| t.duration_secs())
-        .sum();
+    let total_secs: f64 = app.playback.queue.iter().map(|t| t.duration_secs()).sum();
     let track_word = if queue_len == 1 { "track" } else { "tracks" };
 
     let header = div()
@@ -134,7 +133,7 @@ fn render_queue(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> Any
                 .text_color(c(TEXT_MUTED))
                 .child(format!(
                     "{queue_len} {track_word} · {}",
-                    format_duration_secs(total_secs)
+                    format_duration_shared(total_secs)
                 )),
         )
         .child(
@@ -166,6 +165,7 @@ fn render_queue(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> Any
             "queue-list",
             queue_len,
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                let thumb_size = this.thumb_art_size();
                 let current_pos = this.playback.queue_position;
                 let is_playing = this.playback.state.is_playing();
                 let mut rows = Vec::with_capacity(range.len());
@@ -176,16 +176,19 @@ fn render_queue(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> Any
                     };
                     let is_current = idx == current_pos;
                     let is_past = idx < current_pos;
-                    let art_path = this.artwork_for(track.artwork_url.as_deref(), 128);
-                    let dur = format_duration_secs(track.duration_secs());
+                    let art_path = this.artwork_for(
+                        track.artwork_url.as_deref(),
+                        thumb_size,
+                        DirtyPanes::RIGHT_PANEL,
+                    );
+                    let dur = format_duration_shared(track.duration_secs());
                     let title = track.title.clone();
                     let artist = track.artist.clone();
-                    let row_group: SharedString = format!("queue-grp-{idx}").into();
 
                     rows.push(
                         div()
                             .id(("queue-item", idx))
-                            .group(row_group.clone())
+                            .group("queue-item")
                             .w_full()
                             .h(px(54.))
                             .px_2()
@@ -257,11 +260,11 @@ fn render_queue(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> Any
                             )
                             .child(
                                 div()
-                                    .id(("queue-rm", idx))
+                                    .id("queue-rm")
                                     .p_1()
                                     .rounded(px(5.))
                                     .opacity(0.0)
-                                    .group_hover(row_group, |s| s.opacity(1.0))
+                                    .group_hover("queue-item", |s| s.opacity(1.0))
                                     .hover(|s| s.bg(c(BG_ELEVATED)))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
@@ -300,8 +303,12 @@ fn render_queue(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> Any
         .into_any_element()
 }
 
-fn render_lyrics(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> AnyElement {
-    let Some(track) = app.playback.now_playing.clone() else {
+fn render_lyrics(
+    app: &mut AppleMusicApp,
+    last_lyric_scroll: &mut Option<(SharedString, Option<usize>)>,
+    cx: &mut Context<AppleMusicApp>,
+) -> AnyElement {
+    let Some(track) = app.playback.now_playing.as_ref() else {
         return div()
             .flex_1()
             .flex()
@@ -313,8 +320,11 @@ fn render_lyrics(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> An
             .into_any_element();
     };
 
-    let track_key = track.effective_play_id().to_string();
-    let Some(lyrics) = app.lyrics_by_track.get(&track_key).cloned() else {
+    let track_key = track.effective_play_id();
+    let track_title = track.title.clone();
+    let track_artist = track.artist.clone();
+
+    let Some(lyrics) = app.lyrics_by_track.get(track_key).cloned() else {
         return div()
             .flex_1()
             .flex()
@@ -346,11 +356,11 @@ fn render_lyrics(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> An
     let active_idx = active_lyric_index(&lyrics.lines, lyrics.is_synced, now_secs);
 
     let prev_track_changed =
-        app.last_lyric_scroll.as_ref().map(|(k, _)| k.as_str()) != Some(track_key.as_str());
-    let scroll_state_changed = prev_track_changed
-        || app.last_lyric_scroll.as_ref().and_then(|(_, i)| *i) != active_idx;
+        last_lyric_scroll.as_ref().map(|(k, _)| k.as_str()) != Some(track_key);
+    let scroll_state_changed =
+        prev_track_changed || last_lyric_scroll.as_ref().and_then(|(_, i)| *i) != active_idx;
     if scroll_state_changed {
-        app.last_lyric_scroll = Some((track_key, active_idx));
+        *last_lyric_scroll = Some((SharedString::from(track_key), active_idx));
         if prev_track_changed {
             app.lyrics_scroll_handle.set_offset(point(px(0.), px(0.)));
             if let Some(idx) = active_idx
@@ -396,14 +406,14 @@ fn render_lyrics(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> An
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(TEXT_PRIMARY))
-                        .child(track.title),
+                        .child(track_title),
                 )
                 .child(
                     div()
                         .truncate()
                         .text_size(px(11.))
                         .text_color(c(TEXT_SECONDARY))
-                        .child(track.artist),
+                        .child(track_artist),
                 ),
         )
         .when(lyrics.is_synced, |el| {
@@ -453,7 +463,7 @@ fn render_lyrics(app: &mut AppleMusicApp, cx: &mut Context<AppleMusicApp>) -> An
                     .hover(|s| s.bg(c(BG_SURFACE_HOVER)))
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.seek_to_optimistic(seek_to);
-                        cx.notify();
+                        this.notify_panes(DirtyPanes::PLAYER_BAR | DirtyPanes::RIGHT_PANEL, cx);
                     }))
             })
             .text_size(if is_active { px(17.) } else { px(14.) })

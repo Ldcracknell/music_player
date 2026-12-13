@@ -1,20 +1,23 @@
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
 
+use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Track {
-    pub id: String,
-    pub catalog_id: Option<String>,
-    pub play_id: String,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub album_id: Option<String>,
-    pub artist_id: Option<String>,
+    pub id: SharedString,
+    pub catalog_id: Option<SharedString>,
+    pub play_id: SharedString,
+    pub title: SharedString,
+    pub artist: SharedString,
+    pub album: SharedString,
+    pub album_id: Option<SharedString>,
+    pub artist_id: Option<SharedString>,
     pub duration_ms: u64,
-    pub artwork_url: Option<String>,
+    pub artwork_url: Option<SharedString>,
     pub explicit: bool,
     pub track_number: u32,
     pub is_library: bool,
@@ -69,83 +72,83 @@ impl Track {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Album {
-    pub id: String,
-    pub catalog_id: Option<String>,
-    pub name: String,
-    pub artist: String,
-    pub artist_id: Option<String>,
-    pub artwork_url: Option<String>,
-    pub release_year: Option<String>,
-    pub release_date: Option<String>,
+    pub id: SharedString,
+    pub catalog_id: Option<SharedString>,
+    pub name: SharedString,
+    pub artist: SharedString,
+    pub artist_id: Option<SharedString>,
+    pub artwork_url: Option<SharedString>,
+    pub release_year: Option<SharedString>,
+    pub release_date: Option<SharedString>,
     pub is_single: bool,
     pub track_count: u32,
-    pub genre: Option<String>,
+    pub genre: Option<SharedString>,
     pub is_library: bool,
-    pub editorial_notes: Option<String>,
+    pub editorial_notes: Option<SharedString>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Artist {
-    pub id: String,
-    pub catalog_id: Option<String>,
-    pub name: String,
-    pub artwork_url: Option<String>,
+    pub id: SharedString,
+    pub catalog_id: Option<SharedString>,
+    pub name: SharedString,
+    pub artwork_url: Option<SharedString>,
     pub is_library: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Playlist {
-    pub id: String,
-    pub name: String,
-    pub curator: Option<String>,
-    pub description: Option<String>,
-    pub artwork_url: Option<String>,
+    pub id: SharedString,
+    pub name: SharedString,
+    pub curator: Option<SharedString>,
+    pub description: Option<SharedString>,
+    pub artwork_url: Option<SharedString>,
     pub is_library: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SearchResults {
-    pub query: String,
-    pub songs: Vec<Track>,
-    pub albums: Vec<Album>,
-    pub artists: Vec<Artist>,
-    pub playlists: Vec<Playlist>,
+    pub query: SharedString,
+    pub songs: Arc<[Track]>,
+    pub albums: Arc<[Album]>,
+    pub artists: Arc<[Artist]>,
+    pub playlists: Arc<[Playlist]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RecommendationGroup {
-    pub id: String,
-    pub title: String,
-    pub albums: Vec<Album>,
-    pub playlists: Vec<Playlist>,
-    pub tracks: Vec<Track>,
+    pub id: SharedString,
+    pub title: SharedString,
+    pub albums: Arc<[Album]>,
+    pub playlists: Arc<[Playlist]>,
+    pub tracks: Arc<[Track]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct HomeFeed {
-    pub recently_played_albums: Vec<Album>,
-    pub recently_played_playlists: Vec<Playlist>,
-    pub recently_played_tracks: Vec<Track>,
+    pub recently_played_albums: Arc<[Album]>,
+    pub recently_played_playlists: Arc<[Playlist]>,
+    pub recently_played_tracks: Arc<[Track]>,
     pub recommendations: Vec<RecommendationGroup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ChartsFeed {
-    pub songs: Vec<Track>,
-    pub albums: Vec<Album>,
-    pub playlists: Vec<Playlist>,
+    pub songs: Arc<[Track]>,
+    pub albums: Arc<[Album]>,
+    pub playlists: Arc<[Playlist]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct NewReleasesFeed {
-    pub for_you: Vec<Album>,
+    pub for_you: Arc<[Album]>,
     pub new_music_mix: Option<Playlist>,
     pub extra_shelves: Vec<RecommendationGroup>,
 }
@@ -163,16 +166,16 @@ impl NewReleasesFeed {
 pub enum DetailContent {
     Album {
         album: Album,
-        tracks: Vec<Track>,
+        tracks: Arc<[Track]>,
     },
     Playlist {
         playlist: Playlist,
-        tracks: Vec<Track>,
+        tracks: Arc<[Track]>,
     },
     Artist {
         artist: Artist,
-        top_songs: Vec<Track>,
-        albums: Vec<Album>,
+        top_songs: Arc<[Track]>,
+        albums: Arc<[Album]>,
     },
 }
 
@@ -268,7 +271,7 @@ pub struct PlaybackSnapshot {
     pub volume: f64,
     pub shuffle: ShuffleMode,
     pub repeat: RepeatMode,
-    pub queue: Vec<Track>,
+    pub queue: Arc<[Track]>,
     pub queue_position: usize,
 }
 
@@ -282,7 +285,7 @@ impl Default for PlaybackSnapshot {
             volume: 0.75,
             shuffle: ShuffleMode::Off,
             repeat: RepeatMode::None,
-            queue: Vec::new(),
+            queue: Arc::from([]),
             queue_position: 0,
         }
     }
@@ -292,13 +295,13 @@ impl Default for PlaybackSnapshot {
 pub struct LyricLine {
     pub begin_secs: f64,
     pub end_secs: f64,
-    pub text: String,
+    pub text: SharedString,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct TrackLyrics {
-    pub track_id: String,
+    pub track_id: SharedString,
     pub lines: Vec<LyricLine>,
     pub is_synced: bool,
 }
@@ -447,26 +450,28 @@ pub enum BackendEvent {
         duration_secs: f64,
     },
     PlaybackVolumeUpdated(f64),
-    HomeLoaded(HomeFeed),
-    NewReleasesLoaded(NewReleasesFeed),
-    ChartsLoaded(ChartsFeed),
-    SearchCompleted(SearchResults),
+    HomeLoaded(Arc<HomeFeed>),
+    NewReleasesLoaded(Arc<NewReleasesFeed>),
+    ChartsLoaded(Arc<ChartsFeed>),
+    SearchCompleted(Arc<SearchResults>),
     SearchFailed(String),
-    LibrarySongsLoaded(Vec<Track>),
-    LibraryAlbumsLoaded(Vec<Album>),
-    LibraryArtistsLoaded(Vec<Artist>),
-    LibraryPlaylistsLoaded(Vec<Playlist>),
+    LibrarySongsLoaded(Arc<[Track]>),
+    LibraryAlbumsLoaded(Arc<[Album]>),
+    LibraryArtistsLoaded(Arc<[Artist]>),
+    LibraryPlaylistsLoaded(Arc<[Playlist]>),
     DetailLoaded {
         request_id: String,
-        detail: DetailContent,
+        detail: Arc<DetailContent>,
     },
-    LyricsLoaded(TrackLyrics),
+    LyricsLoaded(Arc<TrackLyrics>),
     ArtworkReady {
-        cache_key: String,
-        path: PathBuf,
+        hash: u64,
+        size: u32,
+        path: Arc<Path>,
     },
     ArtworkFailed {
-        cache_key: String,
+        hash: u64,
+        size: u32,
     },
     Notification {
         message: String,
@@ -476,53 +481,102 @@ pub enum BackendEvent {
     QuitRequested,
 }
 
-/// Format seconds into `m:ss` or `h:mm:ss`.
-pub fn format_duration_secs(secs: f64) -> String {
+struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackFmt<N> {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackFmt<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let avail = N.saturating_sub(self.len);
+        let bytes = s.as_bytes();
+        if bytes.len() > avail {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+/// Format seconds into `m:ss` or `h:mm:ss` without heap allocation.
+pub fn format_duration_shared(secs: f64) -> SharedString {
     if !secs.is_finite() || secs <= 0.0 {
-        return "0:00".to_string();
+        return SharedString::new_static("0:00");
     }
     let total = secs.floor() as u64;
     let hours = total / 3600;
     let minutes = (total % 3600) / 60;
     let seconds = total % 60;
+    let mut fmt = StackFmt::<24>::new();
     if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
+        let _ = write!(fmt, "{hours}:{minutes:02}:{seconds:02}");
     } else {
-        format!("{minutes}:{seconds:02}")
+        let _ = write!(fmt, "{minutes}:{seconds:02}");
     }
+    SharedString::from(fmt.as_str())
 }
 
-/// Format an ISO release date string (e.g. `2026-12-11`) into a human-friendly date.
-pub fn format_release_date(raw: &str) -> String {
+/// Format a positive row index without heap allocation.
+#[inline]
+pub fn format_row_index_shared(num: u32) -> SharedString {
+    let mut fmt = StackFmt::<16>::new();
+    let _ = write!(fmt, "{num}");
+    SharedString::from(fmt.as_str())
+}
+
+/// Format an ISO release date string (e.g. `2026-12-11`) into a human-friendly date without `Vec` allocation.
+pub fn format_release_date(raw: &str) -> SharedString {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return SharedString::default();
     }
     let date_part = trimmed.split('T').next().unwrap_or("").trim();
-    let parts: Vec<&str> = date_part.split('-').collect();
-    match parts.as_slice() {
-        [year, month_str, day_str] if year.len() == 4 => {
-            if let (Ok(month), Ok(day)) = (month_str.parse::<usize>(), day_str.parse::<u32>())
-                && (1..=12).contains(&month)
-                && (1..=31).contains(&day)
-            {
-                return format!("{} {}, {}", MONTHS[month - 1], day, year);
+    let mut parts = date_part.split('-');
+    if let (Some(year), Some(month_str), day_opt, None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+        && year.len() == 4
+    {
+        match day_opt {
+            Some(day_str) => {
+                if let (Ok(month), Ok(day)) = (month_str.parse::<usize>(), day_str.parse::<u32>())
+                    && (1..=12).contains(&month)
+                    && (1..=31).contains(&day)
+                {
+                    let mut fmt = StackFmt::<24>::new();
+                    if write!(fmt, "{} {}, {}", MONTHS[month - 1], day, year).is_ok() {
+                        return SharedString::from(fmt.as_str());
+                    }
+                }
             }
-            trimmed.to_string()
-        }
-        [year, month_str] if year.len() == 4 => {
-            if let Ok(month) = month_str.parse::<usize>()
-                && (1..=12).contains(&month)
-            {
-                return format!("{} {}", MONTHS[month - 1], year);
+            None => {
+                if let Ok(month) = month_str.parse::<usize>()
+                    && (1..=12).contains(&month)
+                {
+                    let mut fmt = StackFmt::<16>::new();
+                    if write!(fmt, "{} {}", MONTHS[month - 1], year).is_ok() {
+                        return SharedString::from(fmt.as_str());
+                    }
+                }
             }
-            trimmed.to_string()
         }
-        _ => trimmed.to_string(),
     }
+    SharedString::from(trimmed)
 }
 
 /// Resolve Apple Music artwork URL templates (`{w}`, `{h}`, `{f}`, `{c}`) into a concrete URL.
@@ -544,16 +598,27 @@ pub fn artwork_url_for_size(template: &str, size: u32) -> String {
     url
 }
 
+/// Normalize artwork cache size buckets: fixed non-templated URLs collapse to bucket `0`.
+#[inline]
+pub fn effective_artwork_bucket(template: &str, size: u32) -> u32 {
+    if template.contains("{w}") || template.contains("{h}") {
+        size
+    } else {
+        0
+    }
+}
+
 /// Zero-allocation deterministic FNV-1a 64-bit hash matching `artwork_url_for_size`.
 pub fn artwork_cache_key_u64(template: &str, size: u32) -> u64 {
     let trimmed = template.trim();
     if trimmed.is_empty() {
         return fnv1a_step(0xcbf29ce484222325, &[]);
     }
+    let bucket = effective_artwork_bucket(trimmed, size);
 
-    // Format `size` into a stack buffer (max 10 digits for u32).
+    // Format `bucket` into a stack buffer (max 10 digits for u32).
     let mut size_buf = [0u8; 16];
-    let mut n = size;
+    let mut n = bucket;
     let mut pos = size_buf.len();
     if n == 0 {
         pos -= 1;
@@ -593,10 +658,12 @@ pub fn artwork_cache_key_u64(template: &str, size: u32) -> u64 {
     hash
 }
 
+#[cfg(test)]
 /// Deterministic cache key for an artwork template + size pair.
 pub fn artwork_cache_key(template: &str, size: u32) -> String {
-    let hash = artwork_cache_key_u64(template, size);
-    format!("{hash:016x}_{size}")
+    let bucket = effective_artwork_bucket(template, size);
+    let hash = artwork_cache_key_u64(template, bucket);
+    format!("{hash:016x}_{bucket}")
 }
 
 #[inline]
@@ -672,7 +739,7 @@ pub fn parse_ttml_lyrics(ttml: &str) -> (Vec<LyricLine>, bool) {
             lines.push(LyricLine {
                 begin_secs,
                 end_secs: end_secs.max(begin_secs),
-                text: normalized,
+                text: SharedString::from(normalized),
             });
         }
     }
@@ -787,18 +854,23 @@ fn strip_role_spans(body: &str) -> String {
 }
 
 fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    for quote in ['"', '\''] {
-        let pattern = format!("{name}={quote}");
-        let mut offset = 0;
-        while let Some(found) = attrs[offset..].find(&pattern) {
-            let idx = offset + found;
-            let boundary_ok = idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
-            let val_start = idx + pattern.len();
-            if boundary_ok && let Some(end) = attrs[val_start..].find(quote) {
+    let bytes = attrs.as_bytes();
+    let mut offset = 0;
+    while let Some(found) = attrs[offset..].find(name) {
+        let idx = offset + found;
+        let boundary_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let eq_pos = idx + name.len();
+        if boundary_ok
+            && bytes.get(eq_pos) == Some(&b'=')
+            && let Some(&q) = bytes.get(eq_pos + 1)
+            && (q == b'"' || q == b'\'')
+        {
+            let val_start = eq_pos + 2;
+            if let Some(end) = attrs[val_start..].find(q as char) {
                 return Some(&attrs[val_start..val_start + end]);
             }
-            offset = idx + pattern.len();
         }
+        offset = idx + name.len();
     }
     None
 }
@@ -817,22 +889,22 @@ fn parse_ttml_timestamp(raw: &str) -> Option<f64> {
     } else if let Some(stripped) = s.strip_suffix('h') {
         stripped.trim().parse::<f64>().ok().map(|h| h * 3600.0)
     } else {
-        let parts: Vec<&str> = s.split(':').collect();
-        match parts.len() {
-            1 => parts[0].parse::<f64>().ok(),
-            2 => {
-                let mins = parts[0].parse::<f64>().ok()?;
-                let secs = parts[1].parse::<f64>().ok()?;
+        let mut parts = s.split(':');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(p0), None, None, None) => p0.parse::<f64>().ok(),
+            (Some(p0), Some(p1), None, None) => {
+                let mins = p0.parse::<f64>().ok()?;
+                let secs = p1.parse::<f64>().ok()?;
                 if mins.is_finite() && mins >= 0.0 && secs.is_finite() && secs >= 0.0 {
                     Some(mins * 60.0 + secs)
                 } else {
                     None
                 }
             }
-            3 => {
-                let hours = parts[0].parse::<f64>().ok()?;
-                let mins = parts[1].parse::<f64>().ok()?;
-                let secs = parts[2].parse::<f64>().ok()?;
+            (Some(p0), Some(p1), Some(p2), None) => {
+                let hours = p0.parse::<f64>().ok()?;
+                let mins = p1.parse::<f64>().ok()?;
+                let secs = p2.parse::<f64>().ok()?;
                 if hours.is_finite()
                     && hours >= 0.0
                     && mins.is_finite()
@@ -1013,11 +1085,12 @@ mod tests {
 
     #[test]
     fn test_format_duration_secs() {
-        assert_eq!(format_duration_secs(-1.0), "0:00");
-        assert_eq!(format_duration_secs(0.0), "0:00");
-        assert_eq!(format_duration_secs(65.9), "1:05");
-        assert_eq!(format_duration_secs(320.357), "5:20");
-        assert_eq!(format_duration_secs(3661.0), "1:01:01");
+        assert_eq!(format_duration_shared(-1.0), "0:00");
+        assert_eq!(format_duration_shared(0.0), "0:00");
+        assert_eq!(format_duration_shared(65.9), "1:05");
+        assert_eq!(format_duration_shared(320.357), "5:20");
+        assert_eq!(format_duration_shared(3661.0), "1:01:01");
+        assert_eq!(format_row_index_shared(42), "42");
     }
 
     #[test]
@@ -1275,5 +1348,13 @@ mod tests {
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
         assert_eq!(artwork_cache_key(u, 300), format!("{h1:016x}_300"));
+        assert_eq!(effective_artwork_bucket(u, 300), 300);
+
+        let fixed = "https://is1-ssl.mzstatic.com/image/thumb/gen/1200x1200AM.jpg";
+        assert_eq!(effective_artwork_bucket(fixed, 80), 0);
+        assert_eq!(effective_artwork_bucket(fixed, 300), 0);
+        assert_eq!(artwork_cache_key_u64(fixed, 80), artwork_cache_key_u64(fixed, 300));
+        assert_eq!(artwork_cache_key(fixed, 80), artwork_cache_key(fixed, 300));
+        assert!(artwork_cache_key(fixed, 80).ends_with("_0"));
     }
 }
